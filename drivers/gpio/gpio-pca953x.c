@@ -237,6 +237,7 @@ struct pca953x_chip {
 	const char *const *names;
 	unsigned long driver_data;
 	struct regulator *regulator;
+	struct gpio_desc *gpio;
 
 	const struct pca953x_reg_config *regs;
 };
@@ -1019,6 +1020,7 @@ static int pca953x_probe(struct i2c_client *client,
 						     GPIOD_OUT_LOW);
 		if (IS_ERR(reset_gpio))
 			return PTR_ERR(reset_gpio);
+		chip->gpio = reset_gpio;
 	}
 
 	chip->client = client;
@@ -1036,6 +1038,10 @@ static int pca953x_probe(struct i2c_client *client,
 		return ret;
 	}
 	chip->regulator = reg;
+
+		/* reset output high */
+	if (chip->gpio)
+		gpiod_set_value_cansleep(chip->gpio, 1);
 
 	if (i2c_id) {
 		chip->driver_data = i2c_id->driver_data;
