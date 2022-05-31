@@ -30,6 +30,7 @@ struct pwm_pinctrl_info {
 
 struct pwm_fan_ctx {
 	struct mutex lock;
+	struct platform_device *pdev;
 	struct pwm_device *pwm;
 	struct pwm_pinctrl_info fan_pinctrl;
 	struct regulator *reg_en;
@@ -323,6 +324,7 @@ static int pwm_fan_probe(struct platform_device *pdev)
 	if (!ctx)
 		return -ENOMEM;
 
+	ctx->pdev = pdev;
 	mutex_init(&ctx->lock);
 
 	ctx->pwm = devm_of_pwm_get(dev, dev->of_node, NULL);
@@ -475,6 +477,12 @@ static int pwm_fan_resume(struct device *dev)
 	struct pwm_args pargs;
 	unsigned long duty;
 	int ret;
+
+	pwm_fan_pinctrl_init(ctx->pdev, ctx);
+	ret = pinctrl_select_state(ctx->fan_pinctrl.pinctrl,
+			ctx->fan_pinctrl.pwm);
+	if (ret)
+		return ret;
 
 	if (ctx->reg_en) {
 		ret = regulator_enable(ctx->reg_en);
