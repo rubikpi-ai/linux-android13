@@ -483,10 +483,11 @@ void lt9611_firmware_write(struct lt9611 *pdata, const u8 *f_data,
 		size, total_page, rest_data);
 }
 
-void lt9611_firmware_upgrade(struct lt9611 *pdata,
+int lt9611_firmware_upgrade(struct lt9611 *pdata,
 			const struct firmware *cfg)
 {
 	int i = 0;
+	int status = -1;
 	u8 *fw_read_data = NULL;
 	int data_len = (int)cfg->size;
 
@@ -494,7 +495,7 @@ void lt9611_firmware_upgrade(struct lt9611 *pdata,
 
 	fw_read_data = kzalloc(ALIGN(data_len, 32), GFP_KERNEL);
 	if (!fw_read_data)
-		return;
+		return status;
 
 	pdata->fw_status = UPDATE_RUNNING;
 	lt9611_config(pdata);
@@ -513,13 +514,17 @@ void lt9611_firmware_upgrade(struct lt9611 *pdata,
 
 	if (!memcmp(cfg->data, fw_read_data, data_len)) {
 		pdata->fw_status = UPDATE_SUCCESS;
+		status = 0;
 		pr_debug("LT9611 Firmware upgrade success.\n");
 	} else {
 		pdata->fw_status = UPDATE_FAILED;
+		status = -1;
 		pr_err("LT9611 Firmware upgrade failed\n");
 	}
 
 	kfree(fw_read_data);
+    return status;
+
 }
 
 static void lt9611_firmware_cb(const struct firmware *cfg, void *data)
@@ -531,8 +536,13 @@ static void lt9611_firmware_cb(const struct firmware *cfg, void *data)
 		return;
 	}
 
-	lt9611_firmware_upgrade(pdata, cfg);
-	release_firmware(cfg);
+	if(!lt9611_firmware_upgrade(pdata, cfg)){
+		release_firmware(cfg);
+		msleep(200);
+		kernel_restart(NULL);
+	}else{
+	    release_firmware(cfg);
+	}
 }
 
 static int lt9611_parse_dt_modes(struct device_node *np,
