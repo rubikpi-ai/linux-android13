@@ -1,0 +1,15 @@
+#
+# bmi320 drivers for Invensense MPU devices and combos
+#
+config BMI320
+	tristate
+	select IIO_BUFFER
+	select IIO_BUFFER_CB
+	select IIO_TRIGGERED_BUFFER
+
+config BMI320_IIO
+	tristate "BMI320 devices"
+	depends on SPI && SYSFS
+	select REGMAP_SPI
+	select BMI320
+

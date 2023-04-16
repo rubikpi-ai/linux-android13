@@ -7,6 +7,7 @@
 
 #include <linux/types.h>
 #include <linux/kernel.h>
+#include <linux/reboot.h>
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/device.h>
@@ -152,6 +153,8 @@ static struct lt9611_timing_info lt9611_supp_timing_cfg[] = {
 	{640, 480, 24, 60, 2, 1},
 	{0xffff, 0xffff, 0xff, 0xff, 0xff},
 };
+
+static u8 detect;
 
 static void lt9611_hpd_work(struct work_struct *work)
 {
@@ -483,10 +486,11 @@ void lt9611_firmware_write(struct lt9611 *pdata, const u8 *f_data,
 		size, total_page, rest_data);
 }
 
-void lt9611_firmware_upgrade(struct lt9611 *pdata,
+int lt9611_firmware_upgrade(struct lt9611 *pdata,
 			const struct firmware *cfg)
 {
 	int i = 0;
+	int status = -1;
 	u8 *fw_read_data = NULL;
 	int data_len = (int)cfg->size;
 
@@ -494,7 +498,7 @@ void lt9611_firmware_upgrade(struct lt9611 *pdata,
 
 	fw_read_data = kzalloc(ALIGN(data_len, 32), GFP_KERNEL);
 	if (!fw_read_data)
-		return;
+		return status;
 
 	pdata->fw_status = UPDATE_RUNNING;
 	lt9611_config(pdata);
@@ -513,13 +517,17 @@ void lt9611_firmware_upgrade(struct lt9611 *pdata,
 
 	if (!memcmp(cfg->data, fw_read_data, data_len)) {
 		pdata->fw_status = UPDATE_SUCCESS;
+		status = 0;
 		pr_debug("LT9611 Firmware upgrade success.\n");
 	} else {
 		pdata->fw_status = UPDATE_FAILED;
+		status = -1;
 		pr_err("LT9611 Firmware upgrade failed\n");
 	}
 
 	kfree(fw_read_data);
+    return status;
+
 }
 
 static void lt9611_firmware_cb(const struct firmware *cfg, void *data)
@@ -531,8 +539,13 @@ static void lt9611_firmware_cb(const struct firmware *cfg, void *data)
 		return;
 	}
 
-	lt9611_firmware_upgrade(pdata, cfg);
-	release_firmware(cfg);
+	if(!lt9611_firmware_upgrade(pdata, cfg)){
+		release_firmware(cfg);
+		msleep(200);
+		kernel_restart(NULL);
+	}else{
+	    release_firmware(cfg);
+	}
 }
 
 static int lt9611_parse_dt_modes(struct device_node *np,
@@ -801,7 +814,7 @@ static int lt9611_gpio_configure(struct lt9611 *pdata, bool on)
 			goto hdmi_1p2_error;
 		}
 
-		ret = gpio_direction_output(pdata->reset_gpio, 0);
+		ret = gpio_direction_output(pdata->reset_gpio, 1);
 		if (ret) {
 			pr_err("lt9611 reset gpio direction failed\n");
 			goto reset_error;
@@ -1373,7 +1386,7 @@ lt9611_connector_detect(struct drm_connector *connector, bool force)
 		if (!lt9611_read(pdata, 0x23, &hpd_status, 1)) {
 			if (hpd_status & BIT(1))
 				pdata->status = connector_status_connected;
-			pr_debug("hpd status %x\n", hpd_status);
+			pr_info("hpd status %x\n", hpd_status);
 		} else
 			pr_err("read hpd status failed\n");
 		lt9611_write_byte(pdata, 0xFF, 0x80);
@@ -1382,7 +1395,13 @@ lt9611_connector_detect(struct drm_connector *connector, bool force)
 	} else
 		pdata->status = connector_status_connected;
 
-	return pdata->status;
+	if (pdata->status == connector_status_connected)
+		detect = 1;
+	else
+		detect = 0;
+
+	return connector_status_connected;
+	// return pdata->status;
 }
 
 static int lt9611_read_edid(struct lt9611 *pdata)
@@ -1602,6 +1621,19 @@ static void lt9611_bridge_pre_enable(struct drm_bridge *bridge)
 {
 	struct lt9611 *pdata = bridge_to_lt9611(bridge);
 
+	static unsigned int times = 0;
+ 
+	if(times == 0){
+		times++;
+		return;
+	}
+
+	times++;
+
+	if(times > 0xFFFF){
+		times = 1;
+	}
+
 	pr_debug("bridge pre_enable\n");
 	lt9611_enable_vreg(pdata, true);
 	lt9611_reset(pdata, true);
@@ -1693,12 +1725,37 @@ static ssize_t firmware_upgrade_show(struct device *dev,
 	return scnprintf(buf, 4, "%d\n", pdata->fw_status);
 }
 
+static ssize_t detect_info_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t len)
+{
+	int ret = 0;
+	int32_t command = 0;
+
+	ret = kstrtoint(buf, 10, &command);
+	pr_info("%s, command = %d\n", __func__, command);
+
+	if (command == 0)
+		detect = 0;
+	else
+		detect = 1;
+
+	return len;
+}
+
+static ssize_t detect_info_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	return snprintf(buf, 4, "%d\n", detect);
+}
+
 static DEVICE_ATTR_WO(dump_info);
 static DEVICE_ATTR_RW(firmware_upgrade);
+static DEVICE_ATTR_RW(detect_info);
 
 static struct attribute *lt9611_sysfs_attrs[] = {
 	&dev_attr_dump_info.attr,
 	&dev_attr_firmware_upgrade.attr,
+	&dev_attr_detect_info.attr,
 	NULL,
 };
 
@@ -1783,7 +1840,7 @@ static int lt9611_probe(struct i2c_client *client,
 		goto err_i2c_prog;
 	}
 
-	lt9611_reset(pdata, true);
+	// lt9611_reset(pdata, true);
 
 	ret = lt9611_read_device_id(pdata);
 	if (ret) {
@@ -1801,8 +1858,8 @@ static int lt9611_probe(struct i2c_client *client,
 	}
 
 	chip_version = lt9611_get_version(pdata);
-	pdata->hpd_support = false;
-	if (chip_version) {
+	pdata->hpd_support = true;
+	if (chip_version >= 0x40) {
 		pr_info("LT9611 works, no need to upgrade FW\n");
 	} else {
 		ret = request_firmware_nowait(THIS_MODULE, true,

@@ -911,7 +911,8 @@ int device_links_check_suppliers(struct device *dev)
 		if (link->status != DL_STATE_AVAILABLE &&
 		    !(link->flags & DL_FLAG_SYNC_STATE_ONLY)) {
 			device_links_missing_supplier(dev);
-			ret = -EPROBE_DEFER;
+			if (strcmp(dev_name(dev), "0-001c"))
+				ret = -EPROBE_DEFER;
 			break;
 		}
 		WRITE_ONCE(link->status, DL_STATE_CONSUMER_PROBE);
