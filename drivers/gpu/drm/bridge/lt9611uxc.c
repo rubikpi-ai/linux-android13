@@ -1859,11 +1859,11 @@ static int lt9611_probe(struct i2c_client *client,
 
 	chip_version = lt9611_get_version(pdata);
 	pdata->hpd_support = true;
-	if (chip_version >= 0x40) {
+	if (chip_version == 0x42) {
 		pr_info("LT9611 works, no need to upgrade FW\n");
 	} else {
 		ret = request_firmware_nowait(THIS_MODULE, true,
-			"lt9611_fw.bin", &client->dev, GFP_KERNEL, pdata,
+			"lt9611uxc_fw.bin", &client->dev, GFP_KERNEL, pdata,
 				lt9611_firmware_cb);
 		if (ret) {
 			dev_err(&client->dev,
