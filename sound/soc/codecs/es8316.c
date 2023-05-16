@@ -13,8 +13,11 @@
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/mod_devicetable.h>
+#include <linux/gpio/consumer.h>
 #include <linux/mutex.h>
 #include <linux/regmap.h>
+#include <linux/of_gpio.h>
+#include <linux/gpio.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
@@ -22,7 +25,17 @@
 #include <sound/tlv.h>
 #include <sound/jack.h>
 #include "es8316.h"
+#define DEBUG
+#define CODECDMIC 0
+#define USE_MCLK  0
 
+#define	AMIC 0
+#define	AMIC_INVERT 1
+#define	DMIC 2
+#define	DMIC_INVERT 3
+
+
+#define HPTYPE AMIC
 /* In slave mode at single speed, the codec is documented as accepting 5
  * MCLK/LRCK ratios, but we also add ratio 400, which is commonly used on
  * Intel Cherry Trail platforms (19.2MHz MCLK, 48kHz LRCK).
@@ -42,7 +55,11 @@ struct es8316_priv {
 	unsigned int sysclk;
 	unsigned int allowed_rates[NR_SUPPORTED_MCLK_LRCK_RATIOS];
 	struct snd_pcm_hw_constraint_list sysclk_constraints;
-	bool jd_inverted;
+	bool jd;
+	bool jack_invert;
+	unsigned char mic1_src;
+	int power_3v3_gpio;
+	int power_1v8_gpio;
 };
 
 /*
@@ -86,14 +103,12 @@ static const struct soc_enum dacpol =
 	SOC_ENUM_SINGLE(ES8316_DAC_SET1, 0, 4, dacpol_txt);
 
 static const struct snd_kcontrol_new es8316_snd_controls[] = {
-	SOC_DOUBLE_TLV("Headphone Playback Volume", ES8316_CPHP_ICAL_VOL,
-		       4, 0, 3, 1, hpout_vol_tlv),
 	SOC_DOUBLE_TLV("Headphone Mixer Volume", ES8316_HPMIX_VOL,
 		       4, 0, 11, 0, hpmixer_gain_tlv),
 
 	SOC_ENUM("Playback Polarity", dacpol),
-	SOC_DOUBLE_R_TLV("DAC Playback Volume", ES8316_DAC_VOLL,
-			 ES8316_DAC_VOLR, 0, 0xc0, 1, dac_vol_tlv),
+	//SOC_DOUBLE_R_TLV("DAC Playback Volume", ES8316_DAC_VOLL,
+	//		 ES8316_DAC_VOLR, 0, 0xc0, 1, dac_vol_tlv),
 	SOC_SINGLE("DAC Soft Ramp Switch", ES8316_DAC_SET1, 4, 1, 1),
 	SOC_SINGLE("DAC Soft Ramp Rate", ES8316_DAC_SET1, 2, 4, 0),
 	SOC_SINGLE("DAC Notch Filter Switch", ES8316_DAC_SET2, 6, 1, 0),
@@ -102,7 +117,6 @@ static const struct snd_kcontrol_new es8316_snd_controls[] = {
 	SOC_SINGLE("DAC Mono Mix Switch", ES8316_DAC_SET3, 3, 1, 0),
 
 	SOC_ENUM("Capture Polarity", adcpol),
-	SOC_SINGLE("Mic Boost Switch", ES8316_ADC_D2SEPGA, 0, 1, 0),
 	SOC_SINGLE_TLV("ADC Capture Volume", ES8316_ADC_VOLUME,
 		       0, 0xc0, 1, adc_vol_tlv),
 	SOC_SINGLE_TLV("ADC PGA Gain Volume", ES8316_ADC_PGAGAIN,
@@ -148,7 +162,7 @@ static const char * const es8316_dmic_txt[] = {
 		"dmic data at high level",
 		"dmic data at low level",
 };
-static const unsigned int es8316_dmic_values[] = { 0, 1, 2 };
+static const unsigned int es8316_dmic_values[] = { 0, 2, 3 };
 static const struct soc_enum es8316_dmic_src_enum =
 	SOC_VALUE_ENUM_SINGLE(ES8316_ADC_DMIC, 0, 3,
 			      ARRAY_SIZE(es8316_dmic_txt),
@@ -202,9 +216,8 @@ static const struct snd_kcontrol_new es8316_dacsrc_mux_controls =
 	SOC_DAPM_ENUM("Route", es8316_dacsrc_mux_enum);
 
 static const struct snd_soc_dapm_widget es8316_dapm_widgets[] = {
-	SND_SOC_DAPM_SUPPLY("Bias", ES8316_SYS_PDN, 3, 1, NULL, 0),
-	SND_SOC_DAPM_SUPPLY("Analog power", ES8316_SYS_PDN, 4, 1, NULL, 0),
-	SND_SOC_DAPM_SUPPLY("Mic Bias", ES8316_SYS_PDN, 5, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("Bias", SND_SOC_NOPM, 0, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("Analog power", SND_SOC_NOPM, 0, 0, NULL, 0),
 
 	SND_SOC_DAPM_INPUT("DMIC"),
 	SND_SOC_DAPM_INPUT("MIC1"),
@@ -214,8 +227,8 @@ static const struct snd_soc_dapm_widget es8316_dapm_widgets[] = {
 	SND_SOC_DAPM_MUX("Differential Mux", SND_SOC_NOPM, 0, 0,
 			 &es8316_analog_in_mux_controls),
 
-	SND_SOC_DAPM_SUPPLY("ADC Vref", ES8316_SYS_PDN, 1, 1, NULL, 0),
-	SND_SOC_DAPM_SUPPLY("ADC bias", ES8316_SYS_PDN, 2, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("ADC Vref", SND_SOC_NOPM, 0, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("ADC bias", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_SUPPLY("ADC Clock", ES8316_CLKMGR_CLKSW, 3, 0, NULL, 0),
 	SND_SOC_DAPM_PGA("Line input PGA", ES8316_ADC_PDN_LINSEL,
 			 7, 1, NULL, 0),
@@ -232,8 +245,8 @@ static const struct snd_soc_dapm_widget es8316_dapm_widgets[] = {
 	SND_SOC_DAPM_MUX("DAC Source Mux", SND_SOC_NOPM, 0, 0,
 			 &es8316_dacsrc_mux_controls),
 
-	SND_SOC_DAPM_SUPPLY("DAC Vref", ES8316_SYS_PDN, 0, 1, NULL, 0),
-	SND_SOC_DAPM_SUPPLY("DAC Clock", ES8316_CLKMGR_CLKSW, 2, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("DAC Vref", SND_SOC_NOPM, 0, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("DAC Clock", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_DAC("Right DAC", NULL, ES8316_DAC_PDN, 0, 1),
 	SND_SOC_DAPM_DAC("Left DAC", NULL, ES8316_DAC_PDN, 4, 1),
 
@@ -259,8 +272,8 @@ static const struct snd_soc_dapm_widget es8316_dapm_widgets[] = {
 			     2, 0, NULL, 0),
 	SND_SOC_DAPM_SUPPLY("Headphone Charge Pump", ES8316_CPHP_PDN2,
 			    5, 1, NULL, 0),
-	SND_SOC_DAPM_SUPPLY("Headphone Charge Pump Clock", ES8316_CLKMGR_CLKSW,
-			    4, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("Headphone Charge Pump Clock", SND_SOC_NOPM,
+			    0, 0, NULL, 0),
 
 	SND_SOC_DAPM_OUT_DRV("Left Headphone Driver", ES8316_CPHP_OUTEN,
 			     5, 0, NULL, 0),
@@ -282,8 +295,6 @@ static const struct snd_soc_dapm_widget es8316_dapm_widgets[] = {
 
 static const struct snd_soc_dapm_route es8316_dapm_routes[] = {
 	/* Recording */
-	{"MIC1", NULL, "Mic Bias"},
-	{"MIC2", NULL, "Mic Bias"},
 	{"MIC1", NULL, "Bias"},
 	{"MIC2", NULL, "Bias"},
 	{"MIC1", NULL, "Analog power"},
@@ -354,7 +365,7 @@ static const struct snd_soc_dapm_route es8316_dapm_routes[] = {
 	{"HPOL", NULL, "Headphone Out"},
 	{"HPOR", NULL, "Headphone Out"},
 };
-
+#if USE_MCLK
 static int es8316_set_dai_sysclk(struct snd_soc_dai *codec_dai,
 				 int clk_id, unsigned int freq, int dir)
 {
@@ -362,7 +373,7 @@ static int es8316_set_dai_sysclk(struct snd_soc_dai *codec_dai,
 	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
 	int i, ret;
 	int count = 0;
-
+	dev_dbg(component->dev,"Enter into %s\n", __func__);
 	es8316->sysclk = freq;
 
 	if (freq == 0) {
@@ -388,19 +399,18 @@ static int es8316_set_dai_sysclk(struct snd_soc_dai *codec_dai,
 
 	es8316->sysclk_constraints.list = es8316->allowed_rates;
 	es8316->sysclk_constraints.count = count;
-
 	return 0;
 }
-
+#endif
 static int es8316_set_dai_fmt(struct snd_soc_dai *codec_dai,
 			      unsigned int fmt)
 {
 	struct snd_soc_component *component = codec_dai->component;
 	u8 serdata1 = 0;
 	u8 serdata2 = 0;
-	u8 clksw;
 	u8 mask;
 
+	dev_dbg(component->dev,"Enter into %s\n", __func__);
 	if ((fmt & SND_SOC_DAIFMT_MASTER_MASK) != SND_SOC_DAIFMT_CBS_CFS) {
 		dev_err(component->dev, "Codec driver only supports slave mode\n");
 		return -EINVAL;
@@ -436,10 +446,6 @@ static int es8316_set_dai_fmt(struct snd_soc_dai *codec_dai,
 	snd_soc_component_update_bits(component, ES8316_SERDATA_ADC, mask, serdata2);
 	snd_soc_component_update_bits(component, ES8316_SERDATA_DAC, mask, serdata2);
 
-	/* Enable BCLK and MCLK inputs in slave mode */
-	clksw = ES8316_CLKMGR_CLKSW_MCLK_ON | ES8316_CLKMGR_CLKSW_BCLK_ON;
-	snd_soc_component_update_bits(component, ES8316_CLKMGR_CLKSW, clksw, clksw);
-
 	return 0;
 }
 
@@ -448,11 +454,22 @@ static int es8316_pcm_startup(struct snd_pcm_substream *substream,
 {
 	struct snd_soc_component *component = dai->component;
 	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
+	static int called=1;
 
 	if (es8316->sysclk_constraints.list)
 		snd_pcm_hw_constraint_list(substream->runtime, 0,
 					   SNDRV_PCM_HW_PARAM_RATE,
 					   &es8316->sysclk_constraints);
+
+	if (called) {
+		called++;
+		if (called == 19) {
+			mdelay(5000);
+			snd_soc_component_write(component, 0x4e, 0xf1);
+			snd_soc_component_write(component, 0x4e, 0xf2);
+			called=0;
+		}
+	}
 
 	return 0;
 }
@@ -462,21 +479,23 @@ static int es8316_pcm_hw_params(struct snd_pcm_substream *substream,
 				struct snd_soc_dai *dai)
 {
 	struct snd_soc_component *component = dai->component;
-	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
+	// struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
 	u8 wordlen = 0;
-	int i;
+	// int i;
 
 	/* Validate supported sample rates that are autodetected from MCLK */
-	for (i = 0; i < NR_SUPPORTED_MCLK_LRCK_RATIOS; i++) {
-		const unsigned int ratio = supported_mclk_lrck_ratios[i];
+	// for (i = 0; i < NR_SUPPORTED_MCLK_LRCK_RATIOS; i++) {
+	// 	const unsigned int ratio = supported_mclk_lrck_ratios[i];
 
-		if (es8316->sysclk % ratio != 0)
-			continue;
-		if (es8316->sysclk / ratio == params_rate(params))
-			break;
-	}
-	if (i == NR_SUPPORTED_MCLK_LRCK_RATIOS)
-		return -EINVAL;
+	// 	if (es8316->sysclk % ratio != 0)
+	// 		continue;
+
+	// 	if (es8316->sysclk / ratio == params_rate(params))
+	// 		break;
+	// }
+
+	// if (i == NR_SUPPORTED_MCLK_LRCK_RATIOS)
+	// 	return -EINVAL;
 
 	switch (params_format(params)) {
 	case SNDRV_PCM_FORMAT_S16_LE:
@@ -499,10 +518,17 @@ static int es8316_pcm_hw_params(struct snd_pcm_substream *substream,
 			    ES8316_SERDATA2_LEN_MASK, wordlen);
 	snd_soc_component_update_bits(component, ES8316_SERDATA_ADC,
 			    ES8316_SERDATA2_LEN_MASK, wordlen);
+
+	snd_soc_component_write(component, 0x01, 0x7f);
+	snd_soc_component_write(component, 0x02, 0x09);
+	snd_soc_component_update_bits(component, ES8316_ADC_PDN_LINSEL, 0xcf, 0x00);
+	snd_soc_component_write(component, 0x0a, 0x00);
+	snd_soc_component_write(component, 0x0d, 0x00);
+
 	return 0;
 }
 
-static int es8316_mute(struct snd_soc_dai *dai, int mute)
+static int es8316_mute(struct snd_soc_dai *dai, int mute, int direction)
 {
 	snd_soc_component_update_bits(dai->component, ES8316_DAC_SET1, 0x20,
 			    mute ? 0x20 : 0);
@@ -512,12 +538,137 @@ static int es8316_mute(struct snd_soc_dai *dai, int mute)
 #define ES8316_FORMATS (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S20_3LE | \
 			SNDRV_PCM_FMTBIT_S24_LE)
 
+
+static int es8316_start(struct snd_soc_component *component){
+	snd_soc_component_write(component, ES8316_RESET_REG00, 0x3f);
+	usleep_range(5000, 5500);
+	snd_soc_component_write(component, ES8316_RESET_REG00, 0x00);
+	msleep(30);
+	snd_soc_component_write(component, ES8316_SYS_VMIDSEL_REG0C, 0xFF);
+	msleep(30);
+	snd_soc_component_write(component, ES8316_CLKMGR_CLKSEL_REG02, 0x09);
+	snd_soc_component_write(component, ES8316_CLKMGR_ADCOSR_REG03, 0x32);
+	snd_soc_component_write(component, ES8316_CLKMGR_ADCDIV1_REG04, 0x11);
+	snd_soc_component_write(component, ES8316_CLKMGR_ADCDIV2_REG05, 0x90);
+	snd_soc_component_write(component, ES8316_CLKMGR_DACDIV1_REG06, 0x11);
+	snd_soc_component_write(component, ES8316_CLKMGR_DACDIV2_REG07, 0x90);
+	snd_soc_component_write(component, ES8316_CLKMGR_CPDIV_REG08, 0x00);
+	snd_soc_component_write(component, ES8316_SDP_MS_BCKDIV_REG09, 0x04);
+	snd_soc_component_write(component, ES8316_CLKMGR_CLKSW_REG01, 0x7F);
+	snd_soc_component_write(component, ES8316_CAL_TYPE_REG1C, 0x0F);
+	snd_soc_component_write(component, ES8316_CAL_HPLIV_REG1E, 0x90);
+	snd_soc_component_write(component, ES8316_CAL_HPRIV_REG1F, 0x90);
+	snd_soc_component_write(component, ES8316_ADC_VOLUME_REG27, 0x00);
+	snd_soc_component_write(component, ES8316_ADC_PDN_LINSEL_REG22, 0xc0);
+	snd_soc_component_write(component, ES8316_ADC_D2SEPGA_REG24, 0x00);
+	snd_soc_component_write(component, ES8316_ADC_DMIC_REG25, 0x08);
+	snd_soc_component_write(component, ES8316_DAC_SET2_REG31, 0x20);
+	snd_soc_component_write(component, ES8316_DAC_SET3_REG32, 0x00);
+	snd_soc_component_write(component, ES8316_DAC_VOLL_REG33, 0x00);
+	snd_soc_component_write(component, ES8316_DAC_VOLR_REG34, 0x00);
+	snd_soc_component_write(component, ES8316_SDP_ADCFMT_REG0A, 0x00);
+	snd_soc_component_write(component, ES8316_SDP_DACFMT_REG0B, 0x00);
+	snd_soc_component_write(component, ES8316_SYS_VMIDLOW_REG10, 0x11);
+	snd_soc_component_write(component, ES8316_SYS_VSEL_REG11, 0xFC);
+	snd_soc_component_write(component, ES8316_SYS_REF_REG12, 0x28);
+	snd_soc_component_write(component, ES8316_SYS_LP1_REG0E, 0x04);
+	snd_soc_component_write(component, ES8316_SYS_LP2_REG0F, 0x0C);
+	snd_soc_component_write(component, ES8316_DAC_PDN_REG2F, 0x11);
+	snd_soc_component_write(component, ES8316_HPMIX_SEL_REG13, 0x00);
+	snd_soc_component_write(component, ES8316_HPMIX_SWITCH_REG14, 0x88);
+	snd_soc_component_write(component, ES8316_HPMIX_PDN_REG15, 0x00);
+	snd_soc_component_write(component, ES8316_HPMIX_VOL_REG16, 0xBB);
+	snd_soc_component_write(component, ES8316_CPHP_PDN2_REG1A, 0x10);
+	snd_soc_component_write(component, ES8316_CPHP_LDOCTL_REG1B, 0x30);
+	snd_soc_component_write(component, ES8316_CPHP_PDN1_REG19, 0x02);
+	snd_soc_component_write(component, ES8316_CPHP_ICAL_VOL_REG18, 0x00);
+	snd_soc_component_write(component, ES8316_GPIO_SEL_REG4D, 0x00);
+	snd_soc_component_write(component, ES8316_GPIO_DEBUNCE_INT_REG4E, 0xf2);
+	snd_soc_component_write(component, ES8316_TESTMODE_REG50, 0xA0);
+	snd_soc_component_write(component, ES8316_ADC_MUTE_REG26, 0x00);
+	snd_soc_component_write(component, ES8316_TEST1_REG51, 0x00);
+	snd_soc_component_write(component, ES8316_TEST2_REG52, 0x00);
+	snd_soc_component_write(component, ES8316_SYS_PDN_REG0D, 0x00);
+	snd_soc_component_write(component, ES8316_RESET_REG00, 0xC0);
+	msleep(50);
+	snd_soc_component_write(component, ES8316_ADC_PGAGAIN_REG23, 0x60);
+	snd_soc_component_write(component, ES8316_ADC_PDN_LINSEL_REG22, 0x30);
+	snd_soc_component_write(component, ES8316_ADC_D2SEPGA_REG24, 0x00);
+	/* adc ds mode, HPF enable */
+	snd_soc_component_write(component, ES8316_ADC_DMIC_REG25, 0x08);
+	snd_soc_component_write(component, ES8316_ADC_ALC1_REG29, 0xcd);
+	snd_soc_component_write(component, ES8316_ADC_ALC2_REG2A, 0x08);
+	snd_soc_component_write(component, ES8316_ADC_ALC3_REG2B, 0xa0);
+	snd_soc_component_write(component, ES8316_ADC_ALC4_REG2C, 0x05);
+	snd_soc_component_write(component, ES8316_ADC_ALC5_REG2D, 0x06);
+	snd_soc_component_write(component, ES8316_ADC_ALC6_REG2E, 0x61);
+	/*
+	 * Documentation is unclear, but this value from the vendor driver is
+	 * needed otherwise audio output is silent.
+	 */
+	snd_soc_component_write(component, ES8316_SYS_VMIDSEL, 0xff);
+
+	/*
+	 * Documentation for this register is unclear and incomplete,
+	 * but here is a vendor-provided value that improves volume
+	 * and quality for Intel CHT platforms.
+	 */
+	snd_soc_component_write(component, ES8316_CLKMGR_ADCOSR, 0x32);
+
+//Fix for dmic
+#if CODECDMIC==1
+	snd_soc_component_write(component, 0X01, 0x7f);
+	snd_soc_component_write(component, 0X02, 0x09);
+	snd_soc_component_write(component, 0X03, 0x19);
+	snd_soc_component_write(component, 0X04, 0x21);
+	snd_soc_component_write(component, 0X05, 0x90);
+	snd_soc_component_write(component, 0X06, 0x11);
+	snd_soc_component_write(component, 0X07, 0x90);
+	snd_soc_component_write(component, 0X25, 0x0a);
+	snd_soc_component_write(component, 0X22, 0xc0);
+#endif
+	return 0;
+}
+
+static int es8316_resume(struct snd_soc_component *component)
+{
+	return es8316_start(component);
+}
+
+static void es8316_adc_sel(struct snd_soc_component *component,int adc_source)
+{
+	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
+	if (adc_source==0x20) {
+		if(es8316->mic1_src == 0x20)
+			snd_soc_component_write(component, ES8316_ADC_PDN_LINSEL, 0x20);
+		else
+			snd_soc_component_write(component, ES8316_ADC_PDN_LINSEL, 0x30);
+
+#if CODECDMIC==1
+		snd_soc_component_write(component, 0X25, 0x0a);
+#endif
+	}
+	else if (adc_source==0x30) {
+		if(es8316->mic1_src == 0x20)
+			snd_soc_component_write(component, ES8316_ADC_PDN_LINSEL, 0x30);
+		else
+			snd_soc_component_write(component, ES8316_ADC_PDN_LINSEL, 0x20);
+
+#if CODECDMIC==1
+		snd_soc_component_write(component, 0X25, 0x08);
+#endif
+	}
+}
+
 static const struct snd_soc_dai_ops es8316_ops = {
 	.startup = es8316_pcm_startup,
 	.hw_params = es8316_pcm_hw_params,
 	.set_fmt = es8316_set_dai_fmt,
+#if USE_MCLK
 	.set_sysclk = es8316_set_dai_sysclk,
-	.digital_mute = es8316_mute,
+#endif
+	.mute_stream = es8316_mute,
+	//.no_capture_mute = 1,
 };
 
 static struct snd_soc_dai_driver es8316_dai = {
@@ -537,7 +688,7 @@ static struct snd_soc_dai_driver es8316_dai = {
 		.formats = ES8316_FORMATS,
 	},
 	.ops = &es8316_ops,
-	.symmetric_rates = 1,
+	//.symmetric_rate = 1,
 };
 
 static void es8316_enable_micbias_for_mic_gnd_short_detect(
@@ -546,12 +697,9 @@ static void es8316_enable_micbias_for_mic_gnd_short_detect(
 	struct snd_soc_dapm_context *dapm = snd_soc_component_get_dapm(component);
 
 	snd_soc_dapm_mutex_lock(dapm);
-	snd_soc_dapm_force_enable_pin_unlocked(dapm, "Bias");
 	snd_soc_dapm_force_enable_pin_unlocked(dapm, "Analog power");
-	snd_soc_dapm_force_enable_pin_unlocked(dapm, "Mic Bias");
 	snd_soc_dapm_sync_unlocked(dapm);
 	snd_soc_dapm_mutex_unlock(dapm);
-
 	msleep(20);
 }
 
@@ -561,9 +709,7 @@ static void es8316_disable_micbias_for_mic_gnd_short_detect(
 	struct snd_soc_dapm_context *dapm = snd_soc_component_get_dapm(component);
 
 	snd_soc_dapm_mutex_lock(dapm);
-	snd_soc_dapm_disable_pin_unlocked(dapm, "Mic Bias");
 	snd_soc_dapm_disable_pin_unlocked(dapm, "Analog power");
-	snd_soc_dapm_disable_pin_unlocked(dapm, "Bias");
 	snd_soc_dapm_sync_unlocked(dapm);
 	snd_soc_dapm_mutex_unlock(dapm);
 }
@@ -573,9 +719,13 @@ static irqreturn_t es8316_irq(int irq, void *data)
 	struct es8316_priv *es8316 = data;
 	struct snd_soc_component *comp = es8316->component;
 	unsigned int flags;
+	static int count=1;
 
+	dev_dbg(comp->dev,"Enter into %s\n", __func__);
 	mutex_lock(&es8316->lock);
+	snd_soc_component_write(comp, 0x01, 0x7f);
 
+	msleep(500);
 	regmap_read(es8316->regmap, ES8316_GPIO_FLAG, &flags);
 	if (flags == 0x00)
 		goto out; /* Powered-down / reset */
@@ -584,59 +734,125 @@ static irqreturn_t es8316_irq(int irq, void *data)
 	if (!es8316->jack)
 		goto out;
 
-	if (es8316->jd_inverted)
+	if (es8316->jd)
 		flags ^= ES8316_GPIO_FLAG_HP_NOT_INSERTED;
 
-	dev_dbg(comp->dev, "gpio flags %#04x\n", flags);
-	if (flags & ES8316_GPIO_FLAG_HP_NOT_INSERTED) {
-		/* Jack removed, or spurious IRQ? */
-		if (es8316->jack->status & SND_JACK_MICROPHONE)
-			es8316_disable_micbias_for_mic_gnd_short_detect(comp);
+	if (count) {
+		count++;
+		if (count==5)
+			count=0;
+	}
 
-		if (es8316->jack->status & SND_JACK_HEADPHONE) {
+	dev_dbg(comp->dev,"%s, gpio flags %#04x\n", __func__, flags);
+#if 1
+	if (es8316->jd)
+		flags ^= ES8316_GPIO_FLAG_HP_NOT_INSERTED;
+
+	if (count) {
+		count++;
+		if (count==5)
+			count=0;
+	}
+
+	dev_dbg(comp->dev,"%s, gpio flags %#04x\n", __func__, flags);
+	if (flags & ES8316_GPIO_FLAG_HP_NOT_INSERTED) {
+		dev_dbg(comp->dev,"%s, removed detected--1!\n", __func__);
+		es8316_adc_sel(comp,0x20);
+		snd_soc_component_write(comp, 0x0d, 0x20);
+		/* Jack removed, or spurious IRQ? */
+
+		if ((es8316->jack->status & SND_JACK_HEADPHONE)|count) {
 			snd_soc_jack_report(es8316->jack, 0,
-					    SND_JACK_HEADSET | SND_JACK_BTN_0);
-			dev_dbg(comp->dev, "jack unplugged\n");
+					    SND_JACK_HEADSET);
+			dev_dbg(comp->dev,"%s. jack unplugged\n", __func__);
+			es8316_adc_sel(comp,0x20);
+
+			if (count) {
+				snd_soc_jack_report(es8316->jack,
+								SND_JACK_HEADSET,
+								SND_JACK_HEADSET);
+				snd_soc_jack_report(es8316->jack, 0,
+								SND_JACK_HEADSET);
+				es8316_adc_sel(comp,0x20);
+
+			}
 		}
 	} else if (!(es8316->jack->status & SND_JACK_HEADPHONE)) {
 		/* Jack inserted, determine type */
-		es8316_enable_micbias_for_mic_gnd_short_detect(comp);
+snd_soc_component_write(comp, 0x0d, 0x00);
+        snd_soc_component_write(comp, ES8316_GPIO_DEBUNCE_INT_REG4E, 0xf2);
 		regmap_read(es8316->regmap, ES8316_GPIO_FLAG, &flags);
-		if (es8316->jd_inverted)
+		if (es8316->jd)
 			flags ^= ES8316_GPIO_FLAG_HP_NOT_INSERTED;
-		dev_dbg(comp->dev, "gpio flags %#04x\n", flags);
+		dev_dbg(comp->dev,"%s, gpio flags %#04x\n", __func__, flags);
 		if (flags & ES8316_GPIO_FLAG_HP_NOT_INSERTED) {
 			/* Jack unplugged underneath us */
-			es8316_disable_micbias_for_mic_gnd_short_detect(comp);
+			dev_dbg(comp->dev,"%s, Removal detected--2!\n", __func__);
+		es8316_adc_sel(comp,0x20);
+
 		} else if (flags & ES8316_GPIO_FLAG_GM_NOT_SHORTED) {
+			dev_dbg(comp->dev,"%s, headset detected!\n", __func__);
 			/* Open, headset */
+			es8316_adc_sel(comp,0x30);
+
 			snd_soc_jack_report(es8316->jack,
 					    SND_JACK_HEADSET,
 					    SND_JACK_HEADSET);
 			/* Keep mic-gnd-short detection on for button press */
 		} else {
 			/* Shorted, headphones */
+			dev_dbg(comp->dev,"%s, headphone detected!\n", __func__);
+			if(count)
+				{snd_soc_jack_report(es8316->jack, 0, SND_JACK_HEADSET);}
 			snd_soc_jack_report(es8316->jack,
-					    SND_JACK_HEADPHONE,
-					    SND_JACK_HEADSET);
-			/* No longer need mic-gnd-short detection */
-			es8316_disable_micbias_for_mic_gnd_short_detect(comp);
+						SND_JACK_HEADPHONE,
+						SND_JACK_HEADSET);
+						es8316_adc_sel(comp,0x20);
+
 		}
 	} else if (es8316->jack->status & SND_JACK_MICROPHONE) {
 		/* Interrupt while jack inserted, report button state */
-		if (flags & ES8316_GPIO_FLAG_GM_NOT_SHORTED) {
-			/* Open, button release */
-			snd_soc_jack_report(es8316->jack, 0, SND_JACK_BTN_0);
-		} else {
-			/* Short, button press */
+		dev_dbg(comp->dev,"%s, button detected!\n", __func__);
+					es8316_adc_sel(comp,0x30);
+
+	}else{
+        if (flags & ES8316_GPIO_FLAG_GM_NOT_SHORTED) {
+			dev_dbg(comp->dev,"%s, headset detected!\n", __func__);
+			/* Open, headset */
+						es8316_adc_sel(comp,0x30);
+
+			if(count)
+				{snd_soc_jack_report(es8316->jack, 0, SND_JACK_HEADSET);}
 			snd_soc_jack_report(es8316->jack,
-					    SND_JACK_BTN_0,
-					    SND_JACK_BTN_0);
-		}
+						SND_JACK_HEADSET,
+						SND_JACK_HEADSET);
+        }
+    }
+#else
+	dev_dbg(comp->dev,"%s, gpio flags %#04x\n", __func__, flags);
+
+	if(!(flags&ES8316_GPIO_FLAG_HP_NOT_INSERTED))
+	{
+		es8316_adc_sel(comp,0x20);
+		if ((es8316->jack->status & SND_JACK_HEADPHONE))
+			snd_soc_jack_report(es8316->jack, 0,
+					    SND_JACK_HEADSET );
+	}else if(!(es8316->jack->status & SND_JACK_HEADPHONE)){
+		snd_soc_jack_report(es8316->jack, SND_JACK_HEADSET,
+					    SND_JACK_HEADSET );
+		es8316_adc_sel(comp,0x30);
 	}
 
+
+
+#endif
+
+
 out:
+    mdelay(5);
+
 	mutex_unlock(&es8316->lock);
+	dev_dbg(comp->dev,"Exit %s\n", __func__);
 	return IRQ_HANDLED;
 }
 
@@ -644,14 +860,10 @@ static void es8316_enable_jack_detect(struct snd_soc_component *component,
 				      struct snd_soc_jack *jack)
 {
 	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
+	static int initial=0;
 
-	/*
-	 * Init es8316->jd_inverted here and not in the probe, as we cannot
-	 * guarantee that the bytchr-es8316 driver, which might set this
-	 * property, will probe before us.
-	 */
-	es8316->jd_inverted = device_property_read_bool(component->dev,
-							"everest,jack-detect-inverted");
+	if(!initial){
+	es8316->jd = false;
 
 	mutex_lock(&es8316->lock);
 
@@ -665,15 +877,20 @@ static void es8316_enable_jack_detect(struct snd_soc_component *component,
 				      ES8316_GPIO_ENABLE_INTERRUPT);
 
 	mutex_unlock(&es8316->lock);
-
 	/* Enable irq and sync initial jack state */
 	enable_irq(es8316->irq);
 	es8316_irq(es8316->irq, es8316);
+	initial=1;
+	}
+
 }
 
 static void es8316_disable_jack_detect(struct snd_soc_component *component)
 {
 	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
+
+	if (!es8316->jack)
+		return; /* Already disabled (or never enabled) */
 
 	disable_irq(es8316->irq);
 
@@ -699,63 +916,52 @@ static int es8316_set_jack(struct snd_soc_component *component,
 		es8316_enable_jack_detect(component, jack);
 	else
 		es8316_disable_jack_detect(component);
-
 	return 0;
 }
 
 static int es8316_probe(struct snd_soc_component *component)
 {
 	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
+#if USE_MCLK
 	int ret;
-
+#endif
+	dev_dbg(component->dev,"Enter into %s\n", __func__);
 	es8316->component = component;
 
+#if USE_MCLK
 	es8316->mclk = devm_clk_get_optional(component->dev, "mclk");
 	if (IS_ERR(es8316->mclk)) {
-		dev_err(component->dev, "unable to get mclk\n");
+		dev_err(component->dev,"%s,unable to get mclk\n", __func__);
 		return PTR_ERR(es8316->mclk);
 	}
 	if (!es8316->mclk)
-		dev_warn(component->dev, "assuming static mclk\n");
+		dev_err(component->dev,"%s, assuming static mclk\n", __func__);
 
 	ret = clk_prepare_enable(es8316->mclk);
 	if (ret) {
-		dev_err(component->dev, "unable to enable mclk\n");
+		dev_err(component->dev,"%s, unable to enable mclk\n", __func__);
 		return ret;
 	}
+#endif
 
 	/* Reset codec and enable current state machine */
-	snd_soc_component_write(component, ES8316_RESET, 0x3f);
-	usleep_range(5000, 5500);
-	snd_soc_component_write(component, ES8316_RESET, ES8316_RESET_CSM_ON);
-	msleep(30);
-
-	/*
-	 * Documentation is unclear, but this value from the vendor driver is
-	 * needed otherwise audio output is silent.
-	 */
-	snd_soc_component_write(component, ES8316_SYS_VMIDSEL, 0xff);
-
-	/*
-	 * Documentation for this register is unclear and incomplete,
-	 * but here is a vendor-provided value that improves volume
-	 * and quality for Intel CHT platforms.
-	 */
-	snd_soc_component_write(component, ES8316_CLKMGR_ADCOSR, 0x32);
-
+    es8316_start(component);
 	return 0;
 }
 
 static void es8316_remove(struct snd_soc_component *component)
 {
+#if USE_MCLK
 	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
 
 	clk_disable_unprepare(es8316->mclk);
+#endif
 }
 
 static const struct snd_soc_component_driver soc_component_dev_es8316 = {
 	.probe			= es8316_probe,
 	.remove			= es8316_remove,
+	.resume			= es8316_resume,
 	.set_jack		= es8316_set_jack,
 	.controls		= es8316_snd_controls,
 	.num_controls		= ARRAY_SIZE(es8316_snd_controls),
@@ -791,7 +997,9 @@ static int es8316_i2c_probe(struct i2c_client *i2c_client,
 	struct device *dev = &i2c_client->dev;
 	struct es8316_priv *es8316;
 	int ret;
+	struct device_node *np = i2c_client->dev.of_node;
 
+	printk("Enter into %s\n", __func__);
 	es8316 = devm_kzalloc(&i2c_client->dev, sizeof(struct es8316_priv),
 			      GFP_KERNEL);
 	if (es8316 == NULL)
@@ -802,7 +1010,39 @@ static int es8316_i2c_probe(struct i2c_client *i2c_client,
 	es8316->regmap = devm_regmap_init_i2c(i2c_client, &es8316_regmap);
 	if (IS_ERR(es8316->regmap))
 		return PTR_ERR(es8316->regmap);
-
+	es8316->power_3v3_gpio = of_get_named_gpio(np, "power_3v3-gpio", 0);
+	if (es8316->power_3v3_gpio < 0) {
+		dev_err(dev, "no power_3v3-gpio provided, will not power on device");
+	} else {
+		dev_info(dev, "power_3v3-gpio provided ok");
+		ret = devm_gpio_request_one(dev, es8316->power_3v3_gpio,
+									GPIOF_OUT_INIT_HIGH, "es8316_power_3v3");
+		if (ret) {
+			dev_err(dev, "power_3v3-gpio request failed");
+		}else{
+			dev_info(dev, "power_3v3-gpio request successfull");
+			if (gpio_is_valid(es8316->power_3v3_gpio)) {
+				gpio_set_value(es8316->power_3v3_gpio, 1);
+			}
+		}
+	}
+	es8316->power_1v8_gpio = of_get_named_gpio(np, "power_1v8-gpio", 0);
+	if (es8316->power_1v8_gpio < 0) {
+		dev_err(dev, "no power_1v8-gpio provided, will not power on device");
+	} else {
+		dev_info(dev, "power_1v8-gpio provided ok");
+		ret = devm_gpio_request_one(dev, es8316->power_1v8_gpio,
+									GPIOF_OUT_INIT_HIGH, "es8316_power_1v8");
+		if (ret) {
+			dev_err(dev, "power_1v8-gpio request failed");
+		}else{
+			dev_info(dev, "power_1v8-gpio request successfull");
+			if (gpio_is_valid(es8316->power_1v8_gpio)) {
+				gpio_set_value(es8316->power_1v8_gpio, 1);
+				mdelay(1);
+			}
+		}
+	}
 	es8316->irq = i2c_client->irq;
 	mutex_init(&es8316->lock);
 
@@ -816,6 +1056,16 @@ static int es8316_i2c_probe(struct i2c_client *i2c_client,
 		dev_warn(dev, "Failed to get IRQ %d: %d\n", es8316->irq, ret);
 		es8316->irq = -ENXIO;
 	}
+    es8316->jack_invert=device_property_read_bool(&i2c_client->dev,"jack-invert");
+	dev_dbg(&i2c_client->dev,"jack_invert %d",es8316->jack_invert);
+
+	ret = of_property_read_u8(i2c_client->dev.of_node, "mic1-src", &es8316->mic1_src);
+	if(ret!=0){
+        dev_dbg(&i2c_client->dev,"mic1-src return %d",ret);
+        es8316->mic1_src = 0x20;
+    }
+    dev_dbg(&i2c_client->dev,"mic1-src %x",es8316->mic1_src);
+
 
 	return devm_snd_soc_register_component(&i2c_client->dev,
 				      &soc_component_dev_es8316,
@@ -824,21 +1074,28 @@ static int es8316_i2c_probe(struct i2c_client *i2c_client,
 
 static const struct i2c_device_id es8316_i2c_id[] = {
 	{"es8316", 0 },
+	{"es8336", 0 },
 	{}
 };
 MODULE_DEVICE_TABLE(i2c, es8316_i2c_id);
 
+#ifdef CONFIG_OF
 static const struct of_device_id es8316_of_match[] = {
+	{ .compatible = "everest,es8336", },
 	{ .compatible = "everest,es8316", },
 	{},
 };
 MODULE_DEVICE_TABLE(of, es8316_of_match);
+#endif
 
+#ifdef CONFIG_ACPI
 static const struct acpi_device_id es8316_acpi_match[] = {
-	{"ESSX8316", 0},
+	//{"ESSX8316", 0},
+	{"ESSX8336", 0},
 	{},
 };
 MODULE_DEVICE_TABLE(acpi, es8316_acpi_match);
+#endif
 
 static struct i2c_driver es8316_i2c_driver = {
 	.driver = {
@@ -854,3 +1111,6 @@ module_i2c_driver(es8316_i2c_driver);
 MODULE_DESCRIPTION("Everest Semi ES8316 ALSA SoC Codec Driver");
 MODULE_AUTHOR("David Yang <yangxiaohua@everest-semi.com>");
 MODULE_LICENSE("GPL v2");
+
+
+
