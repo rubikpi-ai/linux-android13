@@ -39,6 +39,7 @@
 #include <linux/spi/spi.h>
 #include <linux/uaccess.h>
 #include <linux/regulator/consumer.h>
+#include <linux/of.h>
 
 /* SPI interface instruction set */
 #define INSTRUCTION_WRITE	0x02
@@ -996,12 +997,12 @@ static int mcp251x_can_probe(struct spi_device *spi)
 	if (IS_ERR(clk))
 		return PTR_ERR(clk);
 
-	freq = clk_get_rate(clk);
-	if (freq == 0 && pdata)
+    ret = of_property_read_u32(spi->dev.of_node, "clock-frequency", &freq);
+	if (ret && pdata)
 		freq = pdata->oscillator_frequency;
 
 	/* Sanity check */
-	if (freq < 1000000 || freq > 25000000)
+	if (freq < 500000 || freq > 12500000)
 		return -ERANGE;
 
 	/* Allocate can/net device */
@@ -1019,7 +1020,7 @@ static int mcp251x_can_probe(struct spi_device *spi)
 	priv = netdev_priv(net);
 	priv->can.bittiming_const = &mcp251x_bittiming_const;
 	priv->can.do_set_mode = mcp251x_do_set_mode;
-	priv->can.clock.freq = freq / 2;
+	priv->can.clock.freq = freq;
 	priv->can.ctrlmode_supported = CAN_CTRLMODE_3_SAMPLES |
 		CAN_CTRLMODE_LOOPBACK | CAN_CTRLMODE_LISTENONLY;
 	if (match)
