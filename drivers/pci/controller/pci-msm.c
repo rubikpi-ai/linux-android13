@@ -404,6 +404,9 @@ enum msm_pcie_irq_event {
 enum msm_pcie_gpio {
 	MSM_PCIE_GPIO_PERST,
 	MSM_PCIE_GPIO_WAKE,
+	MSM_PCIE_GPIO_NTN_PWR,
+	MSM_PCIE_GPIO_USB_HUB_PWR,
+	MSM_PCIE_GPIO_USB_HUB_RST,
 	MSM_PCIE_GPIO_EP,
 	MSM_PCIE_MAX_GPIO
 };
@@ -958,6 +961,9 @@ static struct msm_pcie_vreg_info_t msm_pcie_vreg_info[MSM_PCIE_MAX_VREG] = {
 static struct msm_pcie_gpio_info_t msm_pcie_gpio_info[MSM_PCIE_MAX_GPIO] = {
 	{"perst-gpio", 0, 1, 0, 0, 1},
 	{"wake-gpio", 0, 0, 0, 0, 0},
+	{"ntn-pwr-enable-gpio", 0, 1, 0, 0, 0},
+	{"pcie-usb-hub-power-gpio", 0, 1, 0, 0, 0},
+	{"pcie-usb-hub-ponreset-gpio", 0, 1, 0, 0, 0},
 	{"qcom,ep-gpio", 0, 1, 1, 0, 0}
 };
 
@@ -6151,7 +6157,7 @@ static int msm_pcie_probe(struct platform_device *pdev)
 	int rc_idx = -1;
 	int size;
 	struct msm_pcie_dev_t *pcie_dev;
-	struct device_node *of_node;
+	struct device_node *of_node, *i2c_phandle;
 
 	dev_info(&pdev->dev, "PCIe: %s\n", __func__);
 
@@ -6174,6 +6180,14 @@ static int msm_pcie_probe(struct platform_device *pdev)
 	pcie_dev->rc_idx = rc_idx;
 	pcie_dev->pdev = pdev;
 	pcie_dev->link_status = MSM_PCIE_LINK_DEINIT;
+
+	i2c_phandle = of_parse_phandle(of_node, "pcie-i2c-phandle", 0);
+	if(i2c_phandle && pcie_dev->i2c_ctrl.client == NULL) {
+		printk(KERN_DEBUG "Error: probe defer, rc_idx = %d\n", rc_idx);
+		mutex_unlock(&pcie_drv.drv_lock);
+
+		return -EPROBE_DEFER;
+	}
 
 	PCIE_DBG(pcie_dev, "PCIe: RC index is %d.\n", pcie_dev->rc_idx);
 
@@ -6470,6 +6484,19 @@ static int msm_pcie_probe(struct platform_device *pdev)
 		if (ret)
 			pcie_dev->bdf_count = 0;
 	}
+
+	PCIE_DBG(pcie_dev, "%s: RC%d: Power up to QPS615!\n", dev_name(&pdev->dev),
+					pcie_dev->rc_idx);
+	gpio_set_value(pcie_dev->gpio[MSM_PCIE_GPIO_NTN_PWR].num, 1);
+	msleep(50);
+	PCIE_DBG(pcie_dev, "%s: RC%d: Power up to PCIe USB hub!\n",
+					dev_name(&pdev->dev), pcie_dev->rc_idx);
+	gpio_set_value(pcie_dev->gpio[MSM_PCIE_GPIO_USB_HUB_PWR].num, 1);
+	msleep(50);
+	PCIE_DBG(pcie_dev, "%s: RC%d: Release the reset of endpoint of RC !\n",
+					dev_name(&pdev->dev), pcie_dev->rc_idx);
+	gpio_set_value(pcie_dev->gpio[MSM_PCIE_GPIO_USB_HUB_RST].num, 1);
+	msleep(50);
 
 	if (pcie_dev->boot_option & MSM_PCIE_NO_PROBE_ENUMERATION) {
 		PCIE_DBG(pcie_dev,
@@ -7265,7 +7292,7 @@ static const struct i2c_driver_data ntn3_data = {
 };
 
 static const struct of_device_id of_i2c_id_table[] = {
-	{ .compatible = "qcom,pcie0-i2c-ntn3", .data = &ntn3_data },
+	{ .compatible = "qcom,pcie-i2c-ntn3", .data = &ntn3_data },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, of_i2c_id_table);
@@ -7274,10 +7301,12 @@ static int pcie_i2c_ctrl_probe(struct i2c_client *client,
 				    const struct i2c_device_id *id)
 {
 	int rc_index = -EINVAL;
+	int ret;
 	enum i2c_client_id client_id;
 	struct pcie_i2c_ctrl *i2c_ctrl;
 	const struct of_device_id *match;
 	struct i2c_driver_data *data;
+	struct device_node *of_node;
 
 	if (i2c_check_functionality(client->adapter, I2C_FUNC_I2C) == 0) {
 		dev_err(&client->dev, "I2C functionality not supported\n");
@@ -7293,8 +7322,19 @@ static int pcie_i2c_ctrl_probe(struct i2c_client *client,
 		}
 
 		data = (struct i2c_driver_data *)match->data;
-		rc_index = data->rc_index;
 		client_id = data->client_id;
+
+		of_node = of_parse_phandle(client->dev.of_node, "pcie-phandle", 0);
+		if (!of_node) {
+			dev_err(&client->dev, "PCIe: No pcie phandle found\n");
+			return -ENODEV;
+		}
+		ret = of_property_read_u32(of_node, "cell-index", &rc_index);
+		if (ret) {
+			dev_err(&client->dev, "PCIe: %s: Did not find RC index\n",
+				__func__);
+			return -EINVAL;
+		}
 	}
 
 	if (rc_index >= MAX_RC_NUM) {
