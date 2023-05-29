@@ -60,6 +60,7 @@ struct es8316_priv {
 	unsigned char mic1_src;
 	int power_3v3_gpio;
 	int power_1v8_gpio;
+	int irq_gpio;
 };
 
 /*
@@ -635,31 +636,6 @@ static int es8316_resume(struct snd_soc_component *component)
 	return es8316_start(component);
 }
 
-static void es8316_adc_sel(struct snd_soc_component *component,int adc_source)
-{
-	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
-	if (adc_source==0x20) {
-		if(es8316->mic1_src == 0x20)
-			snd_soc_component_write(component, ES8316_ADC_PDN_LINSEL, 0x20);
-		else
-			snd_soc_component_write(component, ES8316_ADC_PDN_LINSEL, 0x30);
-
-#if CODECDMIC==1
-		snd_soc_component_write(component, 0X25, 0x0a);
-#endif
-	}
-	else if (adc_source==0x30) {
-		if(es8316->mic1_src == 0x20)
-			snd_soc_component_write(component, ES8316_ADC_PDN_LINSEL, 0x30);
-		else
-			snd_soc_component_write(component, ES8316_ADC_PDN_LINSEL, 0x20);
-
-#if CODECDMIC==1
-		snd_soc_component_write(component, 0X25, 0x08);
-#endif
-	}
-}
-
 static const struct snd_soc_dai_ops es8316_ops = {
 	.startup = es8316_pcm_startup,
 	.hw_params = es8316_pcm_hw_params,
@@ -719,14 +695,13 @@ static irqreturn_t es8316_irq(int irq, void *data)
 	struct es8316_priv *es8316 = data;
 	struct snd_soc_component *comp = es8316->component;
 	unsigned int flags;
-	static int count=1;
 
 	dev_dbg(comp->dev,"Enter into %s\n", __func__);
 	mutex_lock(&es8316->lock);
-	snd_soc_component_write(comp, 0x01, 0x7f);
 
 	msleep(500);
 	regmap_read(es8316->regmap, ES8316_GPIO_FLAG, &flags);
+
 	if (flags == 0x00)
 		goto out; /* Powered-down / reset */
 
@@ -734,119 +709,16 @@ static irqreturn_t es8316_irq(int irq, void *data)
 	if (!es8316->jack)
 		goto out;
 
-	if (es8316->jd)
-		flags ^= ES8316_GPIO_FLAG_HP_NOT_INSERTED;
-
-	if (count) {
-		count++;
-		if (count==5)
-			count=0;
-	}
-
-	dev_dbg(comp->dev,"%s, gpio flags %#04x\n", __func__, flags);
-#if 1
-	if (es8316->jd)
-		flags ^= ES8316_GPIO_FLAG_HP_NOT_INSERTED;
-
-	if (count) {
-		count++;
-		if (count==5)
-			count=0;
-	}
-
-	dev_dbg(comp->dev,"%s, gpio flags %#04x\n", __func__, flags);
-	if (flags & ES8316_GPIO_FLAG_HP_NOT_INSERTED) {
-		dev_dbg(comp->dev,"%s, removed detected--1!\n", __func__);
-		es8316_adc_sel(comp,0x20);
-		snd_soc_component_write(comp, 0x0d, 0x20);
-		/* Jack removed, or spurious IRQ? */
-
-		if ((es8316->jack->status & SND_JACK_HEADPHONE)|count) {
-			snd_soc_jack_report(es8316->jack, 0,
+	if (flags & 0x04) {
+		pr_err("3.5mm headphone find\n");
+		snd_soc_jack_report(es8316->jack,
+					SND_JACK_HEADSET,
+					SND_JACK_HEADSET);
+	} else {
+		pr_err("3.5mm headphone not find\n");
+		snd_soc_jack_report(es8316->jack, 0,
 					    SND_JACK_HEADSET);
-			dev_dbg(comp->dev,"%s. jack unplugged\n", __func__);
-			es8316_adc_sel(comp,0x20);
-
-			if (count) {
-				snd_soc_jack_report(es8316->jack,
-								SND_JACK_HEADSET,
-								SND_JACK_HEADSET);
-				snd_soc_jack_report(es8316->jack, 0,
-								SND_JACK_HEADSET);
-				es8316_adc_sel(comp,0x20);
-
-			}
-		}
-	} else if (!(es8316->jack->status & SND_JACK_HEADPHONE)) {
-		/* Jack inserted, determine type */
-snd_soc_component_write(comp, 0x0d, 0x00);
-        snd_soc_component_write(comp, ES8316_GPIO_DEBUNCE_INT_REG4E, 0xf2);
-		regmap_read(es8316->regmap, ES8316_GPIO_FLAG, &flags);
-		if (es8316->jd)
-			flags ^= ES8316_GPIO_FLAG_HP_NOT_INSERTED;
-		dev_dbg(comp->dev,"%s, gpio flags %#04x\n", __func__, flags);
-		if (flags & ES8316_GPIO_FLAG_HP_NOT_INSERTED) {
-			/* Jack unplugged underneath us */
-			dev_dbg(comp->dev,"%s, Removal detected--2!\n", __func__);
-		es8316_adc_sel(comp,0x20);
-
-		} else if (flags & ES8316_GPIO_FLAG_GM_NOT_SHORTED) {
-			dev_dbg(comp->dev,"%s, headset detected!\n", __func__);
-			/* Open, headset */
-			es8316_adc_sel(comp,0x30);
-
-			snd_soc_jack_report(es8316->jack,
-					    SND_JACK_HEADSET,
-					    SND_JACK_HEADSET);
-			/* Keep mic-gnd-short detection on for button press */
-		} else {
-			/* Shorted, headphones */
-			dev_dbg(comp->dev,"%s, headphone detected!\n", __func__);
-			if(count)
-				{snd_soc_jack_report(es8316->jack, 0, SND_JACK_HEADSET);}
-			snd_soc_jack_report(es8316->jack,
-						SND_JACK_HEADPHONE,
-						SND_JACK_HEADSET);
-						es8316_adc_sel(comp,0x20);
-
-		}
-	} else if (es8316->jack->status & SND_JACK_MICROPHONE) {
-		/* Interrupt while jack inserted, report button state */
-		dev_dbg(comp->dev,"%s, button detected!\n", __func__);
-					es8316_adc_sel(comp,0x30);
-
-	}else{
-        if (flags & ES8316_GPIO_FLAG_GM_NOT_SHORTED) {
-			dev_dbg(comp->dev,"%s, headset detected!\n", __func__);
-			/* Open, headset */
-						es8316_adc_sel(comp,0x30);
-
-			if(count)
-				{snd_soc_jack_report(es8316->jack, 0, SND_JACK_HEADSET);}
-			snd_soc_jack_report(es8316->jack,
-						SND_JACK_HEADSET,
-						SND_JACK_HEADSET);
-        }
-    }
-#else
-	dev_dbg(comp->dev,"%s, gpio flags %#04x\n", __func__, flags);
-
-	if(!(flags&ES8316_GPIO_FLAG_HP_NOT_INSERTED))
-	{
-		es8316_adc_sel(comp,0x20);
-		if ((es8316->jack->status & SND_JACK_HEADPHONE))
-			snd_soc_jack_report(es8316->jack, 0,
-					    SND_JACK_HEADSET );
-	}else if(!(es8316->jack->status & SND_JACK_HEADPHONE)){
-		snd_soc_jack_report(es8316->jack, SND_JACK_HEADSET,
-					    SND_JACK_HEADSET );
-		es8316_adc_sel(comp,0x30);
 	}
-
-
-
-#endif
-
 
 out:
     mdelay(5);
@@ -919,12 +791,21 @@ static int es8316_set_jack(struct snd_soc_component *component,
 	return 0;
 }
 
+static struct snd_soc_jack es8316_jack;
+
+/* Headset jack detection DAPM pins */
+static struct snd_soc_jack_pin es8316_headset_pins[] = {
+	{
+		.pin = "Headset",
+		.mask = SND_JACK_HEADSET,
+	},
+};
+
 static int es8316_probe(struct snd_soc_component *component)
 {
 	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
-#if USE_MCLK
 	int ret;
-#endif
+
 	dev_dbg(component->dev,"Enter into %s\n", __func__);
 	es8316->component = component;
 
@@ -943,6 +824,16 @@ static int es8316_probe(struct snd_soc_component *component)
 		return ret;
 	}
 #endif
+
+	ret = snd_soc_card_jack_new(component->card, "Headset",
+				    SND_JACK_HEADSET | SND_JACK_BTN_0,
+				    &es8316_jack,
+				    es8316_headset_pins,
+				    ARRAY_SIZE(es8316_headset_pins));
+	if (ret)
+		pr_err("%s: new a jack failed\n", __func__);
+
+	snd_soc_component_set_jack(component, &es8316_jack, NULL);
 
 	/* Reset codec and enable current state machine */
     es8316_start(component);
@@ -1043,15 +934,26 @@ static int es8316_i2c_probe(struct i2c_client *i2c_client,
 			}
 		}
 	}
-	es8316->irq = i2c_client->irq;
+
+	es8316->irq_gpio = of_get_named_gpio(np, "irq-gpio", 0);
+	if (es8316->irq_gpio < 0) {
+		dev_err(dev, "no irq-gpio provided, will not power on device");
+	} else {
+		dev_info(dev, "irq-gpio provided ok");
+		ret = devm_gpio_request_one(dev, es8316->irq_gpio,
+									GPIOF_IN, "irq-gpio");
+		es8316->irq = gpio_to_irq(es8316->irq_gpio);
+	}
+
 	mutex_init(&es8316->lock);
 
 	ret = devm_request_threaded_irq(dev, es8316->irq, NULL, es8316_irq,
-					IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
+					IRQF_TRIGGER_FALLING | IRQF_TRIGGER_RISING | IRQF_ONESHOT,
 					"es8316", es8316);
 	if (ret == 0) {
 		/* Gets re-enabled by es8316_set_jack() */
 		disable_irq(es8316->irq);
+		dev_warn(dev, "success to get IRQ %d: %d\n", es8316->irq, ret);
 	} else {
 		dev_warn(dev, "Failed to get IRQ %d: %d\n", es8316->irq, ret);
 		es8316->irq = -ENXIO;
