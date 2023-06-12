@@ -405,6 +405,7 @@ enum msm_pcie_gpio {
 	MSM_PCIE_GPIO_PERST,
 	MSM_PCIE_GPIO_WAKE,
 	MSM_PCIE_GPIO_NTN_PWR,
+	MSM_PCIE_GPIO_M2_PWR,
 	MSM_PCIE_GPIO_USB_HUB_PWR,
 	MSM_PCIE_GPIO_USB_HUB_RST,
 	MSM_PCIE_GPIO_EP,
@@ -962,6 +963,7 @@ static struct msm_pcie_gpio_info_t msm_pcie_gpio_info[MSM_PCIE_MAX_GPIO] = {
 	{"perst-gpio", 0, 1, 0, 0, 1},
 	{"wake-gpio", 0, 0, 0, 0, 0},
 	{"ntn-pwr-enable-gpio", 0, 1, 0, 0, 0},
+	{"pcie-m2-power-gpio", 0, 1, 0, 0, 0},
 	{"pcie-usb-hub-power-gpio", 0, 1, 0, 0, 0},
 	{"pcie-usb-hub-ponreset-gpio", 0, 1, 0, 0, 0},
 	{"qcom,ep-gpio", 0, 1, 1, 0, 0}
@@ -6488,6 +6490,10 @@ static int msm_pcie_probe(struct platform_device *pdev)
 	PCIE_DBG(pcie_dev, "%s: RC%d: Power up to QPS615!\n", dev_name(&pdev->dev),
 					pcie_dev->rc_idx);
 	gpio_set_value(pcie_dev->gpio[MSM_PCIE_GPIO_NTN_PWR].num, 1);
+	msleep(50);
+	PCIE_DBG(pcie_dev, "%s: RC%d: Power up to PCIe m.2 slot!\n",
+					dev_name(&pdev->dev), pcie_dev->rc_idx);
+	gpio_set_value(pcie_dev->gpio[MSM_PCIE_GPIO_M2_PWR].num, 1);
 	msleep(50);
 	PCIE_DBG(pcie_dev, "%s: RC%d: Power up to PCIe USB hub!\n",
 					dev_name(&pdev->dev), pcie_dev->rc_idx);
