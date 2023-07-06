@@ -434,6 +434,11 @@ config MICROSEMI_PHY
 	---help---
 	  Currently supports VSC8514, VSC8530, VSC8531, VSC8540 and VSC8541 PHYs
 
+config MOTORCOM_PHY
+	tristate "Motorcom PHYs"
+	---help---
+	  Currently supports yt8511, yt8521, yt8531, yt8614, yt8618, yt8512, yt8512b, yt8510 and yt8010 PHYs
+
 config NATIONAL_PHY
 	tristate "National Semiconductor PHYs"
 	---help---
