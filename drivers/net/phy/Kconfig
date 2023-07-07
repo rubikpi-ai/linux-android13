@@ -211,6 +211,7 @@ endif
 
 config PHYLINK
 	tristate
+	default m
 	depends on NETDEVICES
 	select PHYLIB
 	select SWPHY

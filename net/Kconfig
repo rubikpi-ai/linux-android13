@@ -436,7 +436,8 @@ config NET_DEVLINK
 	imply NET_DROP_MONITOR
 
 config PAGE_POOL
-       bool
+	default y
+	bool
 
 config FAILOVER
 	tristate "Generic failover module"
