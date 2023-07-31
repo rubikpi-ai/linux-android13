@@ -16,23 +16,15 @@
 #include <linux/platform_device.h>
 #include <linux/pwm.h>
 #include <linux/regulator/consumer.h>
-#include <linux/pinctrl/consumer.h>
 #include <linux/sysfs.h>
 #include <linux/thermal.h>
 #include <linux/timer.h>
 
 #define MAX_PWM 255
 
-struct pwm_pinctrl_info {
-	struct pinctrl *pinctrl;
-	struct pinctrl_state *pwm;
-};
-
 struct pwm_fan_ctx {
 	struct mutex lock;
-	struct platform_device *pdev;
 	struct pwm_device *pwm;
-	struct pwm_pinctrl_info fan_pinctrl;
 	struct regulator *reg_en;
 
 	int irq;
@@ -286,30 +278,6 @@ static void pwm_fan_pwm_disable(void *__ctx)
 	del_timer_sync(&ctx->rpm_timer);
 }
 
-static int pwm_fan_pinctrl_init(struct platform_device *pdev,
-					struct pwm_fan_ctx *ctx)
-{
-	int rc = 0;
-
-	ctx->fan_pinctrl.pinctrl = devm_pinctrl_get(&pdev->dev);
-	if (IS_ERR_OR_NULL(ctx->fan_pinctrl.pinctrl)) {
-		rc = PTR_ERR(ctx->fan_pinctrl.pinctrl);
-		pr_err("failed to get pinctrl, rc=%d\n", rc);
-		goto error;
-	}
-
-	ctx->fan_pinctrl.pwm = pinctrl_lookup_state(ctx->fan_pinctrl.pinctrl,
-						       "fan_pwm_out");
-	if (IS_ERR_OR_NULL(ctx->fan_pinctrl.pwm)) {
-		rc = PTR_ERR(ctx->fan_pinctrl.pwm);
-		pr_err("failed to get pinctrl pwm out state, rc=%d\n", rc);
-		goto error;
-	}
-
-error:
-	return rc;
-}
-
 static int pwm_fan_probe(struct platform_device *pdev)
 {
 	struct thermal_cooling_device *cdev;
@@ -324,7 +292,6 @@ static int pwm_fan_probe(struct platform_device *pdev)
 	if (!ctx)
 		return -ENOMEM;
 
-	ctx->pdev = pdev;
 	mutex_init(&ctx->lock);
 
 	ctx->pwm = devm_of_pwm_get(dev, dev->of_node, NULL);
@@ -338,13 +305,6 @@ static int pwm_fan_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, ctx);
-
-	pwm_fan_pinctrl_init(pdev, ctx);
-
-	ret = pinctrl_select_state(ctx->fan_pinctrl.pinctrl,
-			ctx->fan_pinctrl.pwm);
-	if (ret)
-		dev_err(&pdev->dev, "Failed to set pinctrl avtive state!\n");
 
 	ctx->irq = platform_get_irq_optional(pdev, 0);
 	if (ctx->irq == -EPROBE_DEFER)
@@ -457,7 +417,6 @@ static int pwm_fan_suspend(struct device *dev)
 			return ret;
 
 		pwm_disable(ctx->pwm);
-		devm_pinctrl_put(ctx->fan_pinctrl.pinctrl);
 	}
 
 	if (ctx->reg_en) {
@@ -477,12 +436,6 @@ static int pwm_fan_resume(struct device *dev)
 	struct pwm_args pargs;
 	unsigned long duty;
 	int ret;
-
-	pwm_fan_pinctrl_init(ctx->pdev, ctx);
-	ret = pinctrl_select_state(ctx->fan_pinctrl.pinctrl,
-			ctx->fan_pinctrl.pwm);
-	if (ret)
-		return ret;
 
 	if (ctx->reg_en) {
 		ret = regulator_enable(ctx->reg_en);

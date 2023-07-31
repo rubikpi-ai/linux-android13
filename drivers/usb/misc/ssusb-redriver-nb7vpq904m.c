@@ -21,7 +21,6 @@
 
 /* Registers Address */
 #define GEN_DEV_SET_REG			0x00
-#define AUX_SEL_SET_REG			0x09
 #define CHIP_VERSION_REG		0x17
 
 #define REDRIVER_REG_MAX		0x1f
@@ -114,7 +113,6 @@ static const char * const opmode_string[] = {
 	[OP_MODE_USB_AND_DP] = "USB and DP",
 	[OP_MODE_DEFAULT] = "DEFAULT",
 };
-
 #define OPMODESTR(x) opmode_string[x]
 
 static int redriver_i2c_reg_set(struct ssusb_redriver *redriver,
@@ -193,11 +191,6 @@ static int ssusb_redriver_gen_dev_set(struct ssusb_redriver *redriver)
 	}
 
 	redriver->gen_dev_val = val;
-
-	if (redriver->typec_orientation == 1)
-		redriver_i2c_reg_set(redriver, AUX_SEL_SET_REG, 0x00);
-	else
-		redriver_i2c_reg_set(redriver, AUX_SEL_SET_REG, 0x01);
 
 	return redriver_i2c_reg_set(redriver, GEN_DEV_SET_REG, val);
 }
@@ -451,37 +444,6 @@ int redriver_orientation_get(struct device_node *node)
 }
 EXPORT_SYMBOL(redriver_orientation_get);
 
-int redriver_orientation_set(struct device_node *node, int orientation)
-{
-
-	struct ssusb_redriver *redriver;
-	struct i2c_client *client;
-
-	if (!node)
-		return -ENODEV;
-
-	client = of_find_i2c_device_by_node(node);
-	if (!client)
-		return -ENODEV;
-
-	redriver = i2c_get_clientdata(client);
-	if (!redriver)
-		return -EINVAL;
-
-	redriver->typec_orientation = orientation;
-
-	dev_dbg(redriver->dev, "op mode %s\n",
-		OPMODESTR(redriver->op_mode));
-
-	ssusb_redriver_channel_update(redriver);
-	ssusb_redriver_gen_dev_set(redriver);
-
-	redriver->ucsi_i2c_write_err = 0;
-
-	return 0;
-}
-EXPORT_SYMBOL(redriver_orientation_set);
-
 static int ssusb_redriver_ucsi_notifier(struct notifier_block *nb,
 		unsigned long action, void *data)
 {
@@ -570,6 +532,8 @@ int redriver_notify_connect(struct device_node *node)
 	 * and this function also need update !!!.
 	 */
 	if ((redriver->op_mode == OP_MODE_DEFAULT) ||
+	    ((redriver->op_mode != OP_MODE_USB) &&
+	     (redriver->op_mode != OP_MODE_USB_AND_DP)) ||
 	    (!redriver->ucsi_i2c_write_err))
 		return 0;
 

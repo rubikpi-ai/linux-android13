@@ -1493,10 +1493,4 @@ config GPIO_MOCKUP
 	  tools/testing/selftests/gpio/gpio-mockup.sh. Reference the usage in
 	  it.
 
-config GPIO_TCA64
-       bool "tca64 ic"
-       select GPIO_SYSFS
-       help
-         gpio controller for tca64 ic.
-
 endif

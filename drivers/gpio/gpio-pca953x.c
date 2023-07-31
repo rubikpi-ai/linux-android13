@@ -237,7 +237,6 @@ struct pca953x_chip {
 	const char *const *names;
 	unsigned long driver_data;
 	struct regulator *regulator;
-	struct gpio_desc *gpio;
 
 	const struct pca953x_reg_config *regs;
 };
@@ -379,6 +378,9 @@ static bool pca953x_volatile_register(struct device *dev, unsigned int reg)
 static const struct regmap_config pca953x_i2c_regmap = {
 	.reg_bits = 8,
 	.val_bits = 8,
+
+	.use_single_read = true,
+	.use_single_write = true,
 
 	.readable_reg = pca953x_readable_register,
 	.writeable_reg = pca953x_writeable_register,
@@ -1017,7 +1019,6 @@ static int pca953x_probe(struct i2c_client *client,
 						     GPIOD_OUT_LOW);
 		if (IS_ERR(reset_gpio))
 			return PTR_ERR(reset_gpio);
-		chip->gpio = reset_gpio;
 	}
 
 	chip->client = client;
@@ -1035,10 +1036,6 @@ static int pca953x_probe(struct i2c_client *client,
 		return ret;
 	}
 	chip->regulator = reg;
-
-		/* reset output high */
-	if (chip->gpio)
-		gpiod_set_value_cansleep(chip->gpio, 1);
 
 	if (i2c_id) {
 		chip->driver_data = i2c_id->driver_data;
