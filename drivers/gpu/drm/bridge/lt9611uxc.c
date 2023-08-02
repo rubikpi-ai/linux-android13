@@ -1622,6 +1622,19 @@ static void lt9611_bridge_pre_enable(struct drm_bridge *bridge)
 {
 	struct lt9611 *pdata = bridge_to_lt9611(bridge);
 
+	static unsigned int times = 0;
+ 
+	if(times == 0){
+		times++;
+		return;
+	}
+
+	times++;
+
+	if(times > 0xFFFF){
+		times = 1;
+	}
+
 	pr_debug("bridge pre_enable\n");
 	lt9611_enable_vreg(pdata, true);
 	lt9611_reset(pdata, true);
