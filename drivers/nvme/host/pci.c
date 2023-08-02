@@ -40,6 +40,8 @@
 #define NVME_MAX_KB_SZ	4096
 #define NVME_MAX_SEGS	127
 
+#define NVME_POSSIBLE_LA_CPU_NUM 1
+
 static int use_threaded_interrupts;
 module_param(use_threaded_interrupts, int, 0);
 
@@ -2145,7 +2147,7 @@ static void nvme_disable_io_queues(struct nvme_dev *dev)
 
 static unsigned int nvme_max_io_queues(struct nvme_dev *dev)
 {
-	return num_possible_cpus() + dev->nr_write_queues + dev->nr_poll_queues;
+	return NVME_POSSIBLE_LA_CPU_NUM + dev->nr_write_queues + dev->nr_poll_queues;
 }
 
 static int nvme_setup_io_queues(struct nvme_dev *dev)
