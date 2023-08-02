@@ -365,6 +365,17 @@ static int __init rdinit_setup(char *str)
 }
 __setup("rdinit=", rdinit_setup);
 
+static int __init turbox_id_setup(char *str)
+{
+	static char *turbox_id_kernel;
+
+	turbox_id_kernel = str;
+	pr_err("Turbox Software Version in kernel: %s", turbox_id_kernel);
+
+	return 1;
+}
+__setup("ro.turbox.build.id.kernel=", turbox_id_setup);
+
 #ifndef CONFIG_SMP
 static const unsigned int setup_max_cpus = NR_CPUS;
 static inline void setup_nr_cpu_ids(void) { }
