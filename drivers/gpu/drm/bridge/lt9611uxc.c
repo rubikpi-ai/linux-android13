@@ -7,6 +7,7 @@
 
 #include <linux/types.h>
 #include <linux/kernel.h>
+#include <linux/reboot.h>
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/device.h>
@@ -516,6 +517,7 @@ int lt9611_firmware_upgrade(struct lt9611 *pdata,
 		pdata->fw_status = UPDATE_SUCCESS;
 		status = 0;
 		pr_debug("LT9611 Firmware upgrade success.\n");
+		kernel_restart(NULL);
 	} else {
 		pdata->fw_status = UPDATE_FAILED;
 		status = -1;
@@ -811,7 +813,7 @@ static int lt9611_gpio_configure(struct lt9611 *pdata, bool on)
 			goto hdmi_1p2_error;
 		}
 
-		ret = gpio_direction_output(pdata->reset_gpio, 0);
+		ret = gpio_direction_output(pdata->reset_gpio, 1);
 		if (ret) {
 			pr_err("lt9611 reset gpio direction failed\n");
 			goto reset_error;
@@ -1793,7 +1795,7 @@ static int lt9611_probe(struct i2c_client *client,
 		goto err_i2c_prog;
 	}
 
-	lt9611_reset(pdata, true);
+	// lt9611_reset(pdata, true);
 
 	ret = lt9611_read_device_id(pdata);
 	if (ret) {
@@ -1812,7 +1814,7 @@ static int lt9611_probe(struct i2c_client *client,
 
 	chip_version = lt9611_get_version(pdata);
 	pdata->hpd_support = false;
-	if (chip_version) {
+	if (chip_version >= 0x40) {
 		pr_info("LT9611 works, no need to upgrade FW\n");
 	} else {
 		ret = request_firmware_nowait(THIS_MODULE, true,
