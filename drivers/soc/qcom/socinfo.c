@@ -167,7 +167,6 @@ static struct socinfo {
 	__le32 ndefective_parts_array_offset;
 	/* Version 15 */
 	__le32  nmodem_supported;
-	__le32  hardware_version;
 } *socinfo;
 
 /* sysfs attributes */
@@ -187,6 +186,9 @@ static struct socinfo {
 #define SMEM_IMAGE_VERSION_OEM_SIZE 33
 #define SMEM_IMAGE_VERSION_OEM_OFFSET 95
 #define SMEM_IMAGE_VERSION_PARTITION_APPS 10
+
+int softsku_idx;
+module_param_named(softsku_idx, softsku_idx, int, 0644);
 
 /* Version 2 */
 static uint32_t socinfo_get_raw_id(void)
@@ -610,19 +612,6 @@ msm_get_nmodem_supported(struct device *dev,
 }
 ATTR_DEFINE(nmodem_supported);
 
-/* Hardware Version */
-static ssize_t
-msm_get_hardware_version(struct device *dev,
-				struct device_attribute *attr,
-				char *buf)
-{
-	return snprintf(buf, PAGE_SIZE, "%d:%d:%d",\
-		((socinfo_get_platform_version() >> 16) & 0xff),\
-		(socinfo_get_platform_version() & 0xff),\
-		socinfo_get_platform_subtype());
-}
-ATTR_DEFINE(hardware_version);
-
 struct qcom_socinfo {
 	struct soc_device *soc_dev;
 	struct soc_device_attribute attr;
@@ -702,6 +691,8 @@ static const struct soc_id soc_id[] = {
 	{ 498, "YUPIKP-IOT" },
 	{ 499, "YUPIKP" },
 	{ 515, "YUPIK-LTE" },
+	{ 575, "KATMAI" },
+	{ 576, "KATMAIP" },
 };
 
 static struct qcom_socinfo *qsocinfo;
@@ -1022,7 +1013,6 @@ static void socinfo_populate_sysfs(struct qcom_socinfo *qcom_socinfo)
 	msm_custom_socinfo_attrs[i++] = &image_crm_version.attr;
 	msm_custom_socinfo_attrs[i++] = &select_image.attr;
 	msm_custom_socinfo_attrs[i++] = &images.attr;
-	msm_custom_socinfo_attrs[i++] = &dev_attr_hardware_version.attr;
 	msm_custom_socinfo_attrs[i++] = NULL;
 	qcom_socinfo->attr.custom_attr_group = &custom_soc_attr_group;
 }
@@ -1033,11 +1023,6 @@ static void socinfo_print(void)
 	uint32_t f_min = SOCINFO_MINOR(socinfo_format);
 	uint32_t v_maj = SOCINFO_MAJOR(le32_to_cpu(socinfo->ver));
 	uint32_t v_min = SOCINFO_MINOR(le32_to_cpu(socinfo->ver));
-
-	pr_err("SOM Version:%d DK Version:%d Subtype Version:%d\n",\
-		((socinfo_get_platform_version() >> 16) & 0xff),\
-		(socinfo_get_platform_version() & 0xff),\
-		socinfo_get_platform_subtype());
 
 	switch (socinfo_format) {
 	case SOCINFO_VERSION(0, 1):
@@ -1217,7 +1202,6 @@ static void socinfo_print(void)
 		pr_err("Unknown format found: v%u.%u\n", f_maj, f_min);
 		break;
 	}
-	
 }
 
 static const char *socinfo_machine(unsigned int id)
