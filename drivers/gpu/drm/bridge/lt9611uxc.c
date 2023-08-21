@@ -519,6 +519,7 @@ int lt9611_firmware_upgrade(struct lt9611 *pdata,
 		pdata->fw_status = UPDATE_SUCCESS;
 		status = 0;
 		pr_debug("LT9611 Firmware upgrade success.\n");
+		kernel_restart(NULL);
 	} else {
 		pdata->fw_status = UPDATE_FAILED;
 		status = -1;
