@@ -1014,7 +1014,7 @@ static int mcp251x_can_probe(struct spi_device *spi)
 		freq = pdata->oscillator_frequency;
 
 	/* Sanity check */
-	if (freq < 500000 || freq > 12500000)
+	if (freq < 1000000 || freq > 25000000)
 		return -ERANGE;
 
 	/* Allocate can/net device */
@@ -1032,7 +1032,7 @@ static int mcp251x_can_probe(struct spi_device *spi)
 	priv = netdev_priv(net);
 	priv->can.bittiming_const = &mcp251x_bittiming_const;
 	priv->can.do_set_mode = mcp251x_do_set_mode;
-	priv->can.clock.freq = freq;
+	priv->can.clock.freq = freq * 2;
 	priv->can.ctrlmode_supported = CAN_CTRLMODE_3_SAMPLES |
 		CAN_CTRLMODE_LOOPBACK | CAN_CTRLMODE_LISTENONLY;
 	if (match)
