@@ -195,9 +195,9 @@ static int ssusb_redriver_gen_dev_set(struct ssusb_redriver *redriver)
 	redriver->gen_dev_val = val;
 
 	if (redriver->typec_orientation == 1)
-		redriver_i2c_reg_set(redriver, AUX_SEL_SET_REG, 0x00);
-	else
 		redriver_i2c_reg_set(redriver, AUX_SEL_SET_REG, 0x01);
+	else
+		redriver_i2c_reg_set(redriver, AUX_SEL_SET_REG, 0x00);
 
 	return redriver_i2c_reg_set(redriver, GEN_DEV_SET_REG, val);
 }
