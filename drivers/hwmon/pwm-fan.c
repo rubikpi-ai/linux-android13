@@ -310,6 +310,34 @@ error:
 	return rc;
 }
 
+static void pwm_fan_thermal_cooling_device_release(struct device *dev, void *res)
+{
+	thermal_cooling_device_unregister(*(struct thermal_cooling_device **)res);
+}
+
+struct thermal_cooling_device *pwm_fan_thermal_of_cooling_device_register(struct device *dev,
+                                struct device_node *np,
+                                char *type, void *devdata,
+                                const struct thermal_cooling_device_ops *ops)
+{
+	struct thermal_cooling_device **ptr, *tcd;
+
+	ptr = devres_alloc(pwm_fan_thermal_cooling_device_release, sizeof(*ptr),
+                           GFP_KERNEL);
+	if (!ptr)
+		return ERR_PTR(-ENOMEM);
+
+	tcd = thermal_of_cooling_device_register(np, type, devdata, ops);
+	if (IS_ERR(tcd)) {
+		devres_free(ptr);
+		return tcd;
+	}
+	*ptr = tcd;
+	devres_add(dev, ptr);
+
+	return tcd;
+}
+
 static int pwm_fan_probe(struct platform_device *pdev)
 {
 	struct thermal_cooling_device *cdev;
@@ -346,7 +374,7 @@ static int pwm_fan_probe(struct platform_device *pdev)
 	if (ret)
 		dev_err(&pdev->dev, "Failed to set pinctrl avtive state!\n");
 
-	ctx->irq = platform_get_irq_optional(pdev, 0);
+	ctx->irq = platform_get_irq(pdev, 0);
 	if (ctx->irq == -EPROBE_DEFER)
 		return ctx->irq;
 
@@ -426,7 +454,7 @@ static int pwm_fan_probe(struct platform_device *pdev)
 
 	ctx->pwm_fan_state = ctx->pwm_fan_max_state;
 	if (IS_ENABLED(CONFIG_THERMAL)) {
-		cdev = devm_thermal_of_cooling_device_register(dev,
+		cdev = pwm_fan_thermal_of_cooling_device_register(dev,
 			dev->of_node, "pwm-fan", ctx, &pwm_fan_cooling_ops);
 		if (IS_ERR(cdev)) {
 			ret = PTR_ERR(cdev);
