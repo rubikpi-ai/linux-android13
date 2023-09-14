@@ -5556,6 +5556,7 @@ static int dwc3_otg_start_peripheral(struct dwc3_msm *mdwc, int on)
 					DWC31_LINK_LU3LFPSRXTIM(0)));
 		}
 
+		udelay(5000);
 		usb_gadget_vbus_connect(&dwc->gadget);
 		pm_qos_add_request(&mdwc->pm_qos_req_dma,
 				PM_QOS_CPU_DMA_LATENCY, PM_QOS_DEFAULT_VALUE);
