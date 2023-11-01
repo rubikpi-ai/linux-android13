@@ -6187,9 +6187,9 @@ static int msm_pcie_probe(struct platform_device *pdev)
 {
 	int ret = 0;
 	int rc_idx = -1;
-	int size;
+	int size, msm_id = 0;
 	struct msm_pcie_dev_t *pcie_dev;
-	struct device_node *of_node, *i2c_phandle;
+	struct device_node *of_node, *i2c_phandle, *root_node;
 
 	dev_info(&pdev->dev, "PCIe: %s\n", __func__);
 
@@ -6206,6 +6206,20 @@ static int msm_pcie_probe(struct platform_device *pdev)
 
 	if (rc_idx >= MAX_RC_NUM)
 		goto out;
+
+	if ( 1 == rc_idx) {
+		root_node = of_find_node_by_path("/");
+		ret = of_property_read_u32_index(root_node, "qcom,msm-id", 0, &msm_id);
+		if (ret < 0) {
+			dev_err(&pdev->dev, "Device tree not successfully parsed \n");
+			goto out;
+		}
+
+		if (msm_id != 0x1f2) {
+			dev_info(&pdev->dev, "QCS5430 does not have PICe1  break %s\n", __func__);
+			goto out;
+		}
+	}
 
 	pcie_drv.rc_num++;
 	pcie_dev = &msm_pcie_dev[rc_idx];
