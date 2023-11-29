@@ -34,6 +34,23 @@
 #define RTL8211E_RX_DELAY			BIT(2)
 #define RTL8211E_MODE_MII_GMII			BIT(3)
 
+#define RTL8211F_LED_CONTROL_REGISTER		0x10
+
+#define RTL8211F_LED_MODE_A			0x0000
+#define RTL8211F_LED_MODE_B			0x8000
+#define RTL8211F_LED2_ACK			0x4000
+#define RTL8211F_LED2_LINK_1000			0x2000
+#define RTL8211F_LED2_LINK_100			0x0800
+#define RTL8211F_LED2_LINK_10			0x0400
+#define RTL8211F_LED1_ACK			0x0200
+#define RTL8211F_LED1_LINK_1000			0x0100
+#define RTL8211F_LED1_LINK_100			0x0040
+#define RTL8211F_LED1_LINK_10			0x0020
+#define RTL8211F_LED0_ACK			0x0010
+#define RTL8211F_LED0_LINK_1000			0x0008
+#define RTL8211F_LED0_LINK_100			0x0002
+#define RTL8211F_LED0_LINK_10			0x0001
+
 #define RTL8201F_ISR				0x1e
 #define RTL8201F_IER				0x13
 
@@ -53,6 +70,12 @@
 MODULE_DESCRIPTION("Realtek PHY driver");
 MODULE_AUTHOR("Johnson Leung");
 MODULE_LICENSE("GPL");
+
+
+struct rtl821x_priv {
+	int debug_reg;
+	int debug_value;
+};
 
 static int rtl821x_read_page(struct phy_device *phydev)
 {
@@ -80,6 +103,68 @@ static int rtl821x_ack_interrupt(struct phy_device *phydev)
 	err = phy_read(phydev, RTL821x_INSR);
 
 	return (err < 0) ? err : 0;
+}
+
+static ssize_t phy_registers_show(struct device *dev,
+					struct device_attribute *attr,
+					char *buf)
+{
+	ssize_t status;
+	struct mdio_device *mdio = container_of(dev, struct mdio_device, dev);
+	struct phy_device *phydev = container_of(mdio, struct phy_device, mdio);
+	struct rtl821x_priv *priv = phydev->priv;
+
+	status = sprintf(buf, "0x%x  0x%x \n",
+				priv->debug_reg, phy_read(phydev, priv->debug_reg));
+
+	return status;
+}
+
+static ssize_t phy_registers_store(struct device *dev,
+					struct device_attribute *attr,
+					const char *buf, size_t size)
+{
+	int argc;
+	struct mdio_device *mdio = container_of(dev, struct mdio_device, dev);
+	struct phy_device *phydev = container_of(mdio, struct phy_device, mdio);
+	struct rtl821x_priv *priv = phydev->priv;
+
+	argc = sscanf(buf, "0x%x 0x%x", &priv->debug_reg, &priv->debug_value);
+	if (2 == argc)
+		phy_write(phydev, priv->debug_reg, priv->debug_value);
+
+	return size;
+}
+
+static DEVICE_ATTR(phy_registers, 0644, phy_registers_show, phy_registers_store);
+
+static int rtl821x_probe(struct phy_device *phydev)
+{
+	struct device *dev = &phydev->mdio.dev;
+	struct rtl821x_priv *priv;
+	int ret;
+
+	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
+
+	ret = device_create_file(dev, &dev_attr_phy_registers);
+	if (ret < 0) {
+		dev_err(dev, "sysfs files fail\n");
+		return -EINVAL;
+	}
+
+	phydev->priv = priv;
+
+	return 0;
+}
+
+static void rtl821x_remove(struct phy_device *phydev)
+{
+	struct device *dev = &phydev->mdio.dev;
+
+	if (dev)
+		device_remove_file(dev, &dev_attr_phy_registers);
 }
 
 static int rtl8211f_ack_interrupt(struct phy_device *phydev)
@@ -175,6 +260,22 @@ static int rtl8211f_config_init(struct phy_device *phydev)
 	struct device *dev = &phydev->mdio.dev;
 	u16 val = 0, val_rx = 0;
 	int ret;
+
+	val = phy_read(phydev, RTL821x_PAGE_SELECT);
+	if (val < 0) {
+		dev_err(dev, "Failed to read page select register\n");
+		return val;
+	}
+
+	phy_write(phydev, RTL821x_PAGE_SELECT, 0xd04); //page 0xd04
+	phy_write(phydev, RTL8211F_LED_CONTROL_REGISTER, RTL8211F_LED_MODE_A |
+					RTL8211F_LED2_ACK | RTL8211F_LED2_LINK_1000 |
+					RTL8211F_LED2_LINK_100 | RTL8211F_LED2_LINK_10 |
+					RTL8211F_LED1_LINK_1000 | RTL8211F_LED1_LINK_100 |
+					RTL8211F_LED1_LINK_10 | RTL8211F_LED0_ACK |
+					RTL8211F_LED0_LINK_10);
+	phy_write(phydev, RTL821x_PAGE_SELECT, val);
+
 
 	/* enable TX-delay for rgmii-{id,txid}, and disable it for rgmii and
 	 * rgmii-rxid. The RX-delay can be enabled by the external RXDLY pin.
@@ -518,6 +619,8 @@ static struct phy_driver realtek_drvs[] = {
 	}, {
 		PHY_ID_MATCH_EXACT(0x001cc916),
 		.name		= "RTL8211F Gigabit Ethernet",
+		.probe		= rtl821x_probe,
+		.remove		= rtl821x_remove,
 		.config_init	= &rtl8211f_config_init,
 		.ack_interrupt	= &rtl8211f_ack_interrupt,
 		.config_intr	= &rtl8211f_config_intr,

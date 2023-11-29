@@ -148,6 +148,29 @@
 #define YTPHY_REG_SPACE_UTP             0
 #define YTPHY_REG_SPACE_FIBER           2
 
+#define YT8521_LED0_CFG                    0xa00c
+#define YT8521_LED1_CFG                    0xa00d
+#define YT8521_LED2_CFG                    0xa00e
+
+#define YT8521_LED_SRC_SEL_UTP             0x0000
+#define YT8521_LED_SRC_SEL_SERDES          0x4000
+#define YT8521_LED_SRC_SEL_UTP_AND_SERDES  0x8000
+#define YT8521_LED_SRC_SEL_UTP_OR_SERDES   0xc000
+#define YT8521_LED_ACT_BLK_IND             0x2000
+#define YT8521_LED_FDX_ON_EN               0x1000
+#define YT8521_LED_HDX_ON_EN               0x0800
+#define YT8521_LED_TXACT_BLK_EN            0x0400
+#define YT8521_LED_RXACT_BLK_EN            0x0200
+#define YT8521_LED_TXACT_ON_EN             0x0100
+#define YT8521_LED_RXACT_ON_EN             0x0080
+#define YT8521_LED_GT_ON_EN                0x0040
+#define YT8521_LED_HT_ON_EN                0x0020
+#define YT8521_LED_BT_ON_EN                0x0010
+#define YT8521_LED_COL_BLK_EN              0x0008
+#define YT8521_LED_GT_BLK_EN               0x0004
+#define YT8521_LED_HT_BLK_EN               0x0002
+#define YT8521_LED_BT_BLK_EN               0x0001
+
 enum ytphy_wol_feature_trigger_type_e {
 	YTPHY_WOL_FEATURE_PULSE_TRIGGER,
 	YTPHY_WOL_FEATURE_LEVEL_TRIGGER,
@@ -208,6 +231,11 @@ static int ytphy_config_init(struct phy_device *phydev)
 	return 0;
 }
 #endif
+
+struct yt8521_priv {
+	int debug_reg;
+	int debug_value;
+};
 
 static int ytphy_read_ext(struct phy_device *phydev, u32 regnum)
 {
@@ -475,6 +503,118 @@ static int yt8512_read_status(struct phy_device *phydev)
 	phydev->duplex = duplex;
 
 	return 0;
+}
+
+static ssize_t phy_registers_show(struct device *dev,
+					struct device_attribute *attr,
+					char *buf)
+{
+	ssize_t status;
+	struct mdio_device *mdio = container_of(dev, struct mdio_device, dev);
+	struct phy_device *phydev = container_of(mdio, struct phy_device, mdio);
+
+	struct yt8521_priv *priv = phydev->priv;
+	status = sprintf(buf, "0x%x  0x%x \n",
+			priv->debug_reg, phy_read(phydev, priv->debug_reg));
+
+	return status;
+}
+
+
+static ssize_t phy_registers_store(struct device *dev,
+					struct device_attribute *attr,
+					const char *buf,
+					size_t size)
+{
+	int argc;
+	struct mdio_device *mdio = container_of(dev, struct mdio_device, dev);
+	struct phy_device *phydev = container_of(mdio, struct phy_device, mdio);
+	struct yt8521_priv *priv = phydev->priv;
+
+	argc = sscanf(buf, "0x%x 0x%x", &priv->debug_reg, &priv->debug_value);
+	if (2 == argc)
+		phy_write(phydev, priv->debug_reg, priv->debug_value);
+
+	return size;
+}
+
+static ssize_t phy_ext_registers_show(struct device *dev,
+					struct device_attribute *attr,
+					char *buf)
+{
+	ssize_t status;
+	struct mdio_device *mdio = container_of(dev, struct mdio_device, dev);
+	struct phy_device *phydev = container_of(mdio, struct phy_device, mdio);
+	struct yt8521_priv *priv = phydev->priv;
+
+	status = sprintf(buf, "0x%x  0x%x \n",
+				priv->debug_reg, ytphy_read_ext(phydev, priv->debug_reg));
+
+	return status;
+}
+
+static ssize_t phy_ext_registers_store(struct device *dev,
+					struct device_attribute *attr,
+					const char *buf,
+					size_t size)
+{
+	int argc;
+	struct mdio_device *mdio = container_of(dev, struct mdio_device, dev);
+	struct phy_device *phydev = container_of(mdio, struct phy_device, mdio);
+	struct yt8521_priv *priv = phydev->priv;
+
+	argc = sscanf(buf, "0x%x 0x%x", &priv->debug_reg, &priv->debug_value);
+	if (2 == argc)
+		ytphy_write_ext(phydev, priv->debug_reg, priv->debug_value);
+
+	return size;
+}
+
+static DEVICE_ATTR(phy_registers, 0644,
+					phy_registers_show,
+					phy_registers_store);
+
+static DEVICE_ATTR(phy_ext_registers, 0644,
+					phy_ext_registers_show,
+					phy_ext_registers_store);
+
+static struct attribute *sys_device_attributes[] = {
+    &dev_attr_phy_registers.attr,
+    &dev_attr_phy_ext_registers.attr,
+    NULL
+};
+
+static const struct attribute_group sys_device_attr_group = {
+    .attrs = sys_device_attributes,
+};
+
+static int yt8521_probe(struct phy_device *phydev)
+{
+	struct device *dev = &phydev->mdio.dev;
+	struct yt8521_priv *priv;
+	int ret;
+
+	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
+
+	ret = sysfs_create_group(&dev->kobj, &sys_device_attr_group);
+	if (ret < 0) {
+		dev_err(dev, "sysfs files fail\n");
+		return -EINVAL;
+	}
+
+	phydev->priv = priv;
+
+	return 0;
+}
+
+static void yt8521_remove(struct phy_device *phydev)
+{
+	struct device *dev = &phydev->mdio.dev;
+
+	if (dev)
+		sysfs_remove_group(&dev->kobj, &sys_device_attr_group);
 }
 
 #if (KERNEL_VERSION(4, 0, 0) > LINUX_VERSION_CODE)
@@ -807,7 +947,6 @@ static int yt8521_config_init(struct phy_device *phydev)
 	int ret;
 	int val, hw_strap_mode;
 
-	pr_err("ZCG: %s is called!\n", __func__);
 #if (YTPHY_WOL_FEATURE_ENABLE)
 	struct ethtool_wolinfo wol;
 
@@ -840,6 +979,20 @@ static int yt8521_config_init(struct phy_device *phydev)
 	ret = ytphy_write_ext(phydev, YT8521_EXTREG_SLEEP_CONTROL1, val);
 	if (ret < 0)
 		return ret;
+
+	ret = ytphy_write_ext(phydev, YT8521_LED1_CFG,
+				YT8521_LED_SRC_SEL_UTP_OR_SERDES | YT8521_LED_FDX_ON_EN |
+				YT8521_LED_HDX_ON_EN | YT8521_LED_TXACT_BLK_EN |
+				YT8521_LED_RXACT_BLK_EN);
+	if (ret < 0)
+		return ret;
+
+	ret = ytphy_write_ext(phydev, YT8521_LED2_CFG,
+				YT8521_LED_SRC_SEL_UTP_OR_SERDES | YT8521_LED_FDX_ON_EN |
+				YT8521_LED_HDX_ON_EN);
+	if (ret < 0)
+		return ret;
+
 
 	/* enable RXC clock when no wire plug */
 	val = ytphy_read_ext(phydev, 0xc);
@@ -941,7 +1094,6 @@ static int yt8521_read_status(struct phy_device *phydev)
 	volatile int link;
 	int link_utp = 0, link_fiber = 0;
 
-	//pr_err("ZCG: %s is called!\n", __func__);
 	if (YT8521_PHY_MODE_CURR != YT8521_PHY_MODE_FIBER) {
 		/* reading UTP */
 		ret = ytphy_write_ext(phydev, 0xa000, 0);
@@ -1887,7 +2039,6 @@ static int yt8821_config_init(struct phy_device *phydev)
 
 	/* NOTE: this function should not be called more than one for each chip. */
 	hw_strap_mode = ytphy_read_ext(phydev, 0xa001) & 0x7;
-	pr_err("ZCG: %s is called!\n", __func__);
 
 	ytphy_write_ext(phydev, 0xa000, 0);
 #if (KERNEL_VERSION(4, 0, 0) > LINUX_VERSION_CODE) || (KERNEL_VERSION(5, 3, 0) < LINUX_VERSION_CODE)
@@ -2173,6 +2324,8 @@ static struct phy_driver ytphy_drvs[] = {
 		.phy_id_mask    = MOTORCOMM_PHY_ID_MASK,
 		.features       = PHY_GBIT_FEATURES,
 		.flags          = PHY_POLL,
+		.probe          = yt8521_probe,
+		.remove         = yt8521_remove,
 #if (KERNEL_VERSION(4, 0, 0) > LINUX_VERSION_CODE)
 #else
 		.soft_reset     = yt8521_soft_reset,
