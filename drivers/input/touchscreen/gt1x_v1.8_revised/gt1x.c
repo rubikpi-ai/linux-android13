@@ -32,6 +32,9 @@ struct goodix_pinctrl *gt_pinctrl;
 static struct regulator *vdd_ana;
 int gt1x_rst_gpio;
 int gt1x_int_gpio;
+int gt1x_en_gpio;
+int gt1x_func_sel_gpio;
+int gt1x_ana_sw_sel_gpio;
 #endif
 
 static int gt1x_register_powermanger(void);
@@ -309,10 +312,15 @@ static int gt1x_parse_dt(struct device *dev)
 	np = dev->of_node;
 	gt1x_int_gpio = of_get_named_gpio(np, "goodix,irq-gpio", 0);
 	gt1x_rst_gpio = of_get_named_gpio(np, "goodix,reset-gpio", 0);
+	gt1x_en_gpio = of_get_named_gpio(np, "goodix,en-gpio", 0);
+	gt1x_func_sel_gpio = of_get_named_gpio(np, "goodix,func-sel-gpio", 0);
+	gt1x_ana_sw_sel_gpio = of_get_named_gpio(np, "goodix,ana-sw-sel-gpio", 0);
 
-	if (!gpio_is_valid(gt1x_int_gpio) || !gpio_is_valid(gt1x_rst_gpio)) {
-		GTP_ERROR("Invalid GPIO, irq-gpio:%d, rst-gpio:%d",
-			gt1x_int_gpio, gt1x_rst_gpio);
+	if (!gpio_is_valid(gt1x_int_gpio) || !gpio_is_valid(gt1x_rst_gpio)
+		|| !gpio_is_valid(gt1x_en_gpio) || !gpio_is_valid(gt1x_func_sel_gpio)
+		||!gpio_is_valid(gt1x_ana_sw_sel_gpio)) {
+		GTP_ERROR("Invalid GPIO, irq-gpio:%d, rst-gpio:%d, en_gpio = %d, func_sel_gpio = %d, ana_sw_sel_gpio = %d",
+			gt1x_int_gpio, gt1x_rst_gpio, gt1x_en_gpio, gt1x_func_sel_gpio, gt1x_ana_sw_sel_gpio);
 		return -EINVAL;
 	}
 
@@ -421,6 +429,21 @@ static void gt1x_release_resource(void)
 		gpio_free(GTP_RST_PORT);
 	}
 
+	if (gpio_is_valid(gt1x_en_gpio)) {
+		gpio_direction_output(gt1x_en_gpio, 0);
+		gpio_free(gt1x_en_gpio);
+	}
+
+	if (gpio_is_valid(gt1x_func_sel_gpio)) {
+		gpio_direction_input(gt1x_func_sel_gpio);
+		gpio_free(gt1x_func_sel_gpio);
+	}
+
+	if (gpio_is_valid(gt1x_ana_sw_sel_gpio)) {
+		gpio_direction_output(gt1x_ana_sw_sel_gpio, 0);
+		gpio_free(gt1x_ana_sw_sel_gpio);
+	}
+
 #ifdef CONFIG_OF      
 	if (vdd_ana) {
 		gt1x_power_switch(SWITCH_OFF);
@@ -450,6 +473,30 @@ static s32 gt1x_request_gpio(void)
 {
 	s32 ret = 0;
 
+	ret = gpio_request(gt1x_func_sel_gpio, "gt1x_func_sel_gpio");
+	if (ret < 0) {
+		GTP_ERROR("Failed to request GPIO:%d, ERRNO:%d", (s32) gt1x_func_sel_gpio, ret);
+		ret = -ENODEV;
+	}
+
+	GTP_GPIO_AS_INPUT(gt1x_func_sel_gpio);
+
+	ret = gpio_get_value(gt1x_func_sel_gpio);
+
+	/* switch selected TP i2c */
+	if (ret == 1) {
+		ret = gpio_request(gt1x_ana_sw_sel_gpio, "gt1x_ana_sw_sel_gpio");
+		if (ret < 0) {
+			GTP_ERROR("Failed to request GPIO:%d, ERRNO:%d", (s32) gt1x_ana_sw_sel_gpio, ret);
+			ret = -ENODEV;
+		}
+
+		GTP_GPIO_OUTPUT(gt1x_ana_sw_sel_gpio, 1);
+	} else { /* switch selected eDP i2c */
+		GTP_ERROR("switch selected eDP i2c, switch value = %d", ret);
+		ret = -ENODEV;
+	}
+
 	ret = gpio_request(GTP_INT_PORT, "GTP_INT_IRQ");
 	if (ret < 0) {
 		GTP_ERROR("Failed to request GPIO:%d, ERRNO:%d", (s32) GTP_INT_PORT, ret);
@@ -459,13 +506,24 @@ static s32 gt1x_request_gpio(void)
 		gt1x_i2c_client->irq = gpio_to_irq(GTP_INT_PORT);
 	}
 
+	ret = gpio_request(gt1x_en_gpio, "gt1x_en_gpio");
+	if (ret < 0) {
+		GTP_ERROR("Failed to request GPIO:%d, ERRNO:%d", (s32) gt1x_en_gpio, ret);
+		ret = -ENODEV;
+	}
+
+	GTP_GPIO_OUTPUT(gt1x_en_gpio, 1);
+
 	ret = gpio_request(GTP_RST_PORT, "GTP_RST_PORT");
 	if (ret < 0) {
 		GTP_ERROR("Failed to request GPIO:%d, ERRNO:%d", (s32) GTP_RST_PORT, ret);
 		ret = -ENODEV;
 	}
 
-	GTP_GPIO_AS_INPUT(GTP_RST_PORT);
+	GTP_GPIO_OUTPUT(GTP_RST_PORT, 0);
+	msleep(5);
+	GTP_GPIO_OUTPUT(GTP_RST_PORT, 1);
+
 	return ret;
 }
 
