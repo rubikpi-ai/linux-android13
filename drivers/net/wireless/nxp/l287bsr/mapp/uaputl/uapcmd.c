@@ -5,18 +5,23 @@
  *
  * Copyright 2008-2022 NXP
  *
- * This software file (the File) is distributed by NXP
- * under the terms of the GNU General Public License Version 2, June 1991
- * (the License).  You may use, redistribute and/or modify the File in
- * accordance with the terms and conditions of the License, a copy of which
- * is available by writing to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA or on the
- * worldwide web at http://www.gnu.org/licenses/old-licenses/gpl-2.0.txt.
+ * NXP CONFIDENTIAL
+ * The source code contained or described herein and all documents related to
+ * the source code (Materials) are owned by NXP, its
+ * suppliers and/or its licensors. Title to the Materials remains with NXP,
+ * its suppliers and/or its licensors. The Materials contain
+ * trade secrets and proprietary and confidential information of NXP, its
+ * suppliers and/or its licensors. The Materials are protected by worldwide
+ * copyright and trade secret laws and treaty provisions. No part of the
+ * Materials may be used, copied, reproduced, modified, published, uploaded,
+ * posted, transmitted, distributed, or disclosed in any way without NXP's prior
+ * express written permission.
  *
- * THE FILE IS DISTRIBUTED AS-IS, WITHOUT WARRANTY OF ANY KIND, AND THE
- * IMPLIED WARRANTIES OF MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE
- * ARE EXPRESSLY DISCLAIMED.  The License provides additional details about
- * this warranty disclaimer.
+ * No license under any patent, copyright, trade secret or other intellectual
+ * property right is granted to or conferred upon you by disclosure or delivery
+ * of the Materials, either expressly, by implication, inducement, estoppel or
+ * otherwise. Any license under such intellectual property rights must be
+ * express and approved by NXP in writing.
  *
  */
 /****************************************************************************
@@ -417,11 +422,13 @@ static void print_sys_cfg_protocol_usage(void)
 	printf("\n              32 - WPA2");
 	printf("\n              40 - WPA2 Mixed");
 	printf("\n              256 - WPA3 SAE");
+	printf("\n              512 - OWE");
 	printf("\n              empty - Get current protocol");
 	printf("\n          AKM_SUITE: bit 0 - KEY_MGMT_EAP");
 	printf("\n              bit 1 - KEY_MGMT_PSK");
 	printf("\n              bit 2 - KEY_MGMT_NONE");
 	printf("\n              bit 8 - KEY_MGMT_PSK_SHA256");
+	printf("\n              bit 9 - KEY_MGMT_OWE");
 	printf("\n              bit 10 - KEY_MGMT_WPA3_SAE");
 	printf("\n");
 	return;
@@ -4111,7 +4118,8 @@ int apcmd_sys_cfg_protocol(int argc, char *argv[])
 	if ((argc == 1) && ((atoi(argv[0]) == PROTOCOL_WPA) ||
 			    (atoi(argv[0]) == PROTOCOL_WPA2) ||
 			    (atoi(argv[0]) == PROTOCOL_WPA2_MIXED) ||
-			    (atoi(argv[0]) == PROTOCOL_WPA3_SAE))) {
+			    (atoi(argv[0]) == PROTOCOL_WPA3_SAE) ||
+			    (atoi(argv[0]) == PROTOCOL_OWE))) {
 		get_akm_val = 1;
 	}
 
@@ -4160,8 +4168,9 @@ int apcmd_sys_cfg_protocol(int argc, char *argv[])
 			cmd_buf->action = ACTION_SET;
 			tlv->protocol = (t_u16)atoi(argv[0]);
 			printf("protocol: 0x%x\n", tlv->protocol);
-			if (tlv->protocol & (PROTOCOL_WPA | PROTOCOL_WPA2 |
-					     PROTOCOL_WPA3_SAE)) {
+			if (tlv->protocol &
+			    (PROTOCOL_WPA | PROTOCOL_WPA2 | PROTOCOL_WPA3_SAE |
+			     PROTOCOL_OWE)) {
 				akmp_tlv->tag = MRVL_AKMP_TLV_ID;
 				akmp_tlv->length = 4; /* sizeof(tlvbuf_akmp) -
 							 TLVHEADER_LEN */
@@ -6517,132 +6526,6 @@ int get_sys_cfg_11n(HTCap_t *pHtCap)
 		free(buffer);
 	return ret;
 }
-
-#ifdef RX_PACKET_COALESCE
-void print_rx_packet_coalesc_help()
-{
-	printf("\nUSAGE: rxpktcoal_cfg [PKT-THRESHOLD] [TIMEOUT]\n\n");
-	printf("OPTIONS:");
-	printf("PKT-THRESHOLD: count after which packets would be sent to host. Valid values 1-7\n");
-	printf("\tTIMEOUT: Time after which packets would be sent to host Valid values 1-4\n");
-	printf("\tCoalescing is disabled if both or either of PKT-THRESHOLD or TIMEOUT is zero\n\n");
-	printf("\tEmpty - Get current packet coalescing settings\n");
-}
-int apcmd_rx_pkt_coalesce(int argc, char *argv[])
-{
-	apcmdbuf_sys_configure *cmd_buf = NULL;
-	tlvbuf_rx_pkt_coal_t *tlv = NULL;
-	t_u8 *buffer = NULL;
-	t_u16 cmd_len = 0;
-	t_u16 buf_len = MRVDRV_SIZE_OF_CMD_BUFFER;
-	int ret = UAP_SUCCESS;
-	int opt;
-
-	while ((opt = getopt_long(argc, argv, "+", cmd_options, NULL)) != -1) {
-		switch (opt) {
-		default:
-			print_rx_packet_coalesc_help();
-			return UAP_SUCCESS;
-		}
-	}
-	argc -= optind;
-	argv += optind;
-
-	/* Check arguments */
-	if (argc) {
-		if (argc != 2) {
-			printf("ERR: Invalid no. of arguments.\n");
-			print_rx_packet_coalesc_help();
-			return UAP_FAILURE;
-		}
-		if ((ISDIGIT(argv[0]) == 0) || (ISDIGIT(argv[1]) == 0)) {
-			printf("ERR: Invalid arguments %s/%s. Both params must be digits.\n",
-			       argv[0], argv[1]);
-			print_rx_packet_coalesc_help();
-			return UAP_FAILURE;
-		}
-	}
-
-	/* Initialize the command buffer */
-	buffer = (t_u8 *)malloc(buf_len);
-
-	if (!buffer) {
-		printf("ERR:Cannot allocate buffer for command!\n");
-		return UAP_FAILURE;
-	}
-	memset(buffer, 0, buf_len);
-
-	/* Locate headers */
-	cmd_buf = (apcmdbuf_sys_configure *)buffer;
-	tlv = (tlvbuf_rx_pkt_coal_t *)(buffer + sizeof(apcmdbuf_sys_configure));
-
-	/* Initialize the command length */
-	if (argc) {
-		cmd_len = sizeof(apcmdbuf_sys_configure) +
-			  sizeof(tlvbuf_rx_pkt_coal_t);
-		cmd_buf->action = ACTION_SET;
-	} else {
-		cmd_len = sizeof(apcmdbuf_sys_configure) + TLVHEADER_LEN;
-		cmd_buf->action = ACTION_GET;
-	}
-
-	/* Fill the command buffer */
-	cmd_buf->cmd_code = APCMD_SYS_CONFIGURE;
-	cmd_buf->size = cmd_len - BUF_HEADER_SIZE;
-	cmd_buf->seq_num = 0;
-	cmd_buf->result = 0;
-
-	if (!argc) {
-		tlv->tag = MRVL_RX_PKT_COAL_TLV_ID;
-		tlv->length = 0;
-		// endian_convert_tlv_header_out(tlv);
-	} else {
-		tlv->length = sizeof(tlvbuf_rx_pkt_coal_t) - TLVHEADER_LEN;
-		tlv->tag = MRVL_RX_PKT_COAL_TLV_ID;
-		tlv->rx_pkt_count = uap_cpu_to_le32(atoi(argv[0]));
-		tlv->delay = uap_cpu_to_le16(atoi(argv[1]));
-	}
-
-	endian_convert_tlv_header_out(tlv);
-	/* Send the command */
-	ret = uap_ioctl((t_u8 *)cmd_buf, &cmd_len, buf_len);
-	/* Process response */
-	if (ret == UAP_SUCCESS) {
-		/* Verify response */
-		if (cmd_buf->cmd_code !=
-		    (APCMD_SYS_CONFIGURE | APCMD_RESP_CHECK)) {
-			printf("ERR:Corrupted response! cmd_code=%x\n",
-			       cmd_buf->cmd_code);
-			free(buffer);
-			return UAP_FAILURE;
-		}
-		/* Print response */
-		if (cmd_buf->result == CMD_SUCCESS) {
-			if (argc) {
-				printf("Configure RX packet coalesce parameters successful\n");
-			} else {
-				print_tlv(
-					(t_u8 *)tlv,
-					cmd_buf->size -
-						sizeof(apcmdbuf_sys_configure) +
-						BUF_HEADER_SIZE);
-			}
-
-		} else {
-			if (argc)
-				printf("ERR:Could not set RX packet coalesce parameters!\n");
-			else
-				printf("ERR: Could not get RX packet coalesce parameters!\n");
-			ret = UAP_FAILURE;
-		}
-	} else {
-		printf("ERR:Command sending failed!\n");
-	}
-	if (buffer)
-		free(buffer);
-	return ret;
-}
-#endif
 
 /**
  *  @brief Creates a sys_cfg request for 11n parameters

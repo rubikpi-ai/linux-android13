@@ -103,6 +103,11 @@
 	GoAgeoutTime=0|x <use default ageout time (default) | set Go age out time xTU(TU 100ms)>
 	multi_dtim=0|x <use default DTIM interval(default) | set x*beacon_period as DTIM interval>
 	inact_tmo=0|x <use default IEEE ps inactivity timout value (default) | use IEEE ps inactivity timeout value x ms>
+	drcs_chantime_mode=0|x <channel time and mode for DRCS, use default value (default) | use setting value>
+	  Bit31~Bit24:Channel time for channel index0;
+	  Bit23~Bit16:mode for channel index0; 0|1 <PM1 | Null2Self>
+	  Bit15~Bit8:Channel time for channel index1;
+	  Bit7~Bit0:mode for channel index1; 0|1 <PM1 | Null2Self>
 	roamoffload_in_hs=0|1 <always enable fw roaming (default) | enable fw roaming only when host suspend>
 	uap_max_sta: Maximum number of STA for UAP/GO (default 0, max 64)
 	host_mlme=0|1 <Disable Host MLME support (default)| Enable Host MLME support>
@@ -1230,6 +1235,7 @@ sys_cfg_auth
         AUTHMODE :     0 - Open authentication
                        1 - Shared key authentication
                        3 - WPA3 SAE
+                       4 - OWE
                        255 - Auto (Open and Shared key) authentication
         PWE derivation :        0 - Looping only (default)
                                 1 - H2E only
@@ -1259,6 +1265,7 @@ sys_cfg_protocol
 			32		  WPA2
 			40		 WPA, WPA2 Mixed Mode // use of WPA/TKIP is not recommended anymore
 			256		 WPA3 SAE
+			512		 OWE
     empty - Get current encryption protocol
 
     AKM_SUITE:
@@ -2520,25 +2527,6 @@ txpwrlimit_5g_cfg_set
         ./uaputl.exe hostcmd config/txpwrlimit_cfg.conf txpwrlimit_cfg_get
         ./uaputl.exe hostcmd config/txpwrlimit_cfg.conf txpwrlimit_2g_cfg_set
         ./uaputl.exe hostcmd config/txpwrlimit_cfg.conf txpwrlimit_5g_cfg_set
-
-rxpktcoal_cfg
--------------
-   "./uaputl.exe rxpktcoal_cfg [PKT-THRESHOLD] [TIMEOUT]"
-
-	This is used to get/set RX packet coalescing paramters
-
-    The supported option are:
-        [PKT-THRESHOLD]: count after which packets would be sent to host. Valid values 1-7
-        [TIMEOUT]: timeout in ms after which packets would be sent to host. Valid values 1-4
-        Coalescing is disabled if both or either of packet_thershold and delay is zero
-
-        RX packet coalescing parameters can be changed only when device is in
-        idle state i.e. all interfaces are disconnected.
-
-    Example:
-    ./uaputl.exe rxpktcoal_cfg      : Display RX packet coalescing settings
-    ./uaputl.exe rxpktcoal_cfg 5 1  : Enable RX packet coalescing: packet count 5, delay 1.
-    ./uaputl.exe rxpktcoal_cfg 0 0  : Disable RX packet coalescing.
 
 tx_data_pause
 -------------

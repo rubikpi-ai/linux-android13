@@ -2,21 +2,28 @@
  *
  * @brief Program to configure addition parameters into the mlandriver
  *
+ * Usage: mlanconfig mlanX cmd [...]
+ *
  *
  * Copyright 2008-2021 NXP
  *
- * This software file (the File) is distributed by NXP
- * under the terms of the GNU General Public License Version 2, June 1991
- * (the License).  You may use, redistribute and/or modify the File in
- * accordance with the terms and conditions of the License, a copy of which
- * is available by writing to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA or on the
- * worldwide web at http://www.gnu.org/licenses/old-licenses/gpl-2.0.txt.
+ * NXP CONFIDENTIAL
+ * The source code contained or described herein and all documents related to
+ * the source code (Materials) are owned by NXP, its
+ * suppliers and/or its licensors. Title to the Materials remains with NXP,
+ * its suppliers and/or its licensors. The Materials contain
+ * trade secrets and proprietary and confidential information of NXP, its
+ * suppliers and/or its licensors. The Materials are protected by worldwide
+ * copyright and trade secret laws and treaty provisions. No part of the
+ * Materials may be used, copied, reproduced, modified, published, uploaded,
+ * posted, transmitted, distributed, or disclosed in any way without NXP's prior
+ * express written permission.
  *
- * THE FILE IS DISTRIBUTED AS-IS, WITHOUT WARRANTY OF ANY KIND, AND THE
- * IMPLIED WARRANTIES OF MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE
- * ARE EXPRESSLY DISCLAIMED.  The License provides additional details about
- * this warranty disclaimer.
+ * No license under any patent, copyright, trade secret or other intellectual
+ * property right is granted to or conferred upon you by disclosure or delivery
+ * of the Materials, either expressly, by implication, inducement, estoppel or
+ * otherwise. Any license under such intellectual property rights must be
+ * express and approved by NXP in writing.
  *
  */
 /************************************************************************
@@ -39,6 +46,7 @@ Change log:
 #define IW_MAX_PRIV_NUM 1024
 
 #define MAX_MEF_NUM_ENTRIES 100
+#define MAX_TLV_ARGS 30
 
 /********************************************************
 		Local Variables
@@ -3049,7 +3057,7 @@ static int process_tdls_setinfo(int argc, char *argv[])
 	FILE *config_file = NULL;
 	int li = 0, arg_num = 0, ret = 0, i = 0, cmd_found = 0,
 	    pairwise_index = 0, akm_index = 0, pmkid_index = 0;
-	char *args[30] = {NULL}, *pos = NULL;
+	char *args[MAX_TLV_ARGS] = {NULL}, *pos = NULL;
 	t_u16 cmd_len = 0, tlv_len = 0, tlv_len_rsn = 0, tlv_len_supp_chan = 0,
 	      tlv_len_domain = 0;
 	t_u16 no_of_sub_band = 0, no_of_supp_chan_sub_band = 0,
@@ -3119,7 +3127,7 @@ static int process_tdls_setinfo(int argc, char *argv[])
 			cmd_len += tlv_len;
 			/* Set TLV fields */
 			tlv->tag = TLV_TYPE_RATES;
-			tlv->length = arg_num - 1;
+			tlv->length = MIN(MAX_TLV_ARGS - 1, arg_num - 1);
 			for (i = 0; i < tlv->length; i++) {
 				tlv->rates[i] = (t_u8)A2HEXDECIMAL(args[i + 1]);
 			}
@@ -3148,7 +3156,7 @@ static int process_tdls_setinfo(int argc, char *argv[])
 			cmd_len += tlv_len;
 			/* Set TLV fields */
 			tlv->tag = TLV_TYPE_EXTCAP;
-			tlv->length = arg_num - 1;
+			tlv->length = MIN(MAX_TLV_ARGS - 1, arg_num - 1);
 			for (i = 0; i < tlv->length; i++) {
 				tlv->ext_cap[i] =
 					(t_u8)A2HEXDECIMAL(args[i + 1]);
@@ -3244,9 +3252,12 @@ static int process_tdls_setinfo(int argc, char *argv[])
 				rsn_ie->group_cipher_suite[i] =
 					(t_u8)A2HEXDECIMAL(args[i + 1]);
 		} else if (strcmp(args[0], "PairwiseCipherCount") == 0) {
-			rsn_ie->pairwise_cipher_count = (t_u16)atoi(args[1]);
-			rsn_ie->pairwise_cipher_count =
-				cpu_to_le16(rsn_ie->pairwise_cipher_count);
+			if (rsn_ie) {
+				rsn_ie->pairwise_cipher_count =
+					(t_u16)atoi(args[1]);
+				rsn_ie->pairwise_cipher_count = cpu_to_le16(
+					rsn_ie->pairwise_cipher_count);
+			}
 		} else if (strncmp(args[0], "PairwiseCipherSuite", 19) == 0) {
 			if (pairwise_index > MAX_PAIRWISE_CIPHER_SUITE_COUNT) {
 				printf("PairwiseCipherSuite exceeds max count\n");
@@ -3352,18 +3363,22 @@ static int process_tdls_setinfo(int argc, char *argv[])
 			tlv_len_supp_chan = sizeof(tlvbuf_SupportedChannels_t);
 			cmd_len += tlv_len_supp_chan;
 		} else if (strncmp(args[0], "FirstChannelNo", 14) == 0) {
-			supp_chan->subband[no_of_supp_chan_sub_band].start_chan =
-				atoi(args[1]);
+			if (supp_chan)
+				supp_chan->subband[no_of_supp_chan_sub_band]
+					.start_chan = atoi(args[1]);
 		} else if (strcmp(args[0], "NumberofSubBandChannels") == 0) {
-			supp_chan->subband[no_of_supp_chan_sub_band].num_chans =
-				atoi(args[1]);
-			no_of_supp_chan_sub_band++;
-			tlv_len_supp_chan +=
-				sizeof(IEEEtypes_SupportChan_Subband_t);
-			supp_chan->length +=
-				sizeof(IEEEtypes_SupportChan_Subband_t);
-			cmd_len += sizeof(IEEEtypes_SupportChan_Subband_t);
-			endian_convert_tlv_header_out(supp_chan);
+			if (supp_chan) {
+				supp_chan->subband[no_of_supp_chan_sub_band]
+					.num_chans = atoi(args[1]);
+				no_of_supp_chan_sub_band++;
+				tlv_len_supp_chan +=
+					sizeof(IEEEtypes_SupportChan_Subband_t);
+				supp_chan->length +=
+					sizeof(IEEEtypes_SupportChan_Subband_t);
+				cmd_len +=
+					sizeof(IEEEtypes_SupportChan_Subband_t);
+				endian_convert_tlv_header_out(supp_chan);
+			}
 		} else if (strcmp(args[0], "SupportedRegulatoryClasses") == 0) {
 			/* Append a new TLV */
 			reg_class =
@@ -3372,19 +3387,25 @@ static int process_tdls_setinfo(int argc, char *argv[])
 			reg_class->tag = TLV_TYPE_REGULATORY_CLASSES;
 			cmd_len += tlv_len_reg_class;
 		} else if (strcmp(args[0], "CurrentRegulatoryClass") == 0) {
-			reg_class->regulatory_class.cur_regulatory_class =
-				atoi(args[1]);
-			reg_class->length = 1;
-		} else if (strcmp(args[0], "NumofRegulatoryClasses") == 0) {
-			num_of_regulatory_class = atoi(args[1]);
-			reg_class->length += num_of_regulatory_class;
-			cmd_len += num_of_regulatory_class;
-			endian_convert_tlv_header_out(reg_class);
-		} else if (strcmp(args[0], "ListOfRegulatoryClasses") == 0) {
-			for (i = 0; i < num_of_regulatory_class; i++)
+			if (reg_class) {
 				reg_class->regulatory_class
-					.regulatory_classes_list[i] =
-					(t_u8)A2HEXDECIMAL(args[i + 1]);
+					.cur_regulatory_class = atoi(args[1]);
+				reg_class->length = 1;
+			}
+		} else if (strcmp(args[0], "NumofRegulatoryClasses") == 0) {
+			if (reg_class) {
+				num_of_regulatory_class = atoi(args[1]);
+				reg_class->length += num_of_regulatory_class;
+				cmd_len += num_of_regulatory_class;
+				endian_convert_tlv_header_out(reg_class);
+			}
+		} else if (strcmp(args[0], "ListOfRegulatoryClasses") == 0) {
+			if (reg_class) {
+				for (i = 0; i < num_of_regulatory_class; i++)
+					reg_class->regulatory_class
+						.regulatory_classes_list[i] =
+						(t_u8)A2HEXDECIMAL(args[i + 1]);
+			}
 		} else if (strcmp(args[0], "CountryInfo") == 0) {
 			/* Append a new TLV */
 			domain = (tlvbuf_DomainParamSet_t *)(buffer + cmd_len);

@@ -5,18 +5,23 @@
  *
  * Copyright 2008-2022 NXP
  *
- * This software file (the File) is distributed by NXP
- * under the terms of the GNU General Public License Version 2, June 1991
- * (the License).  You may use, redistribute and/or modify the File in
- * accordance with the terms and conditions of the License, a copy of which
- * is available by writing to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA or on the
- * worldwide web at http://www.gnu.org/licenses/old-licenses/gpl-2.0.txt.
+ * NXP CONFIDENTIAL
+ * The source code contained or described herein and all documents related to
+ * the source code (Materials) are owned by NXP, its
+ * suppliers and/or its licensors. Title to the Materials remains with NXP,
+ * its suppliers and/or its licensors. The Materials contain
+ * trade secrets and proprietary and confidential information of NXP, its
+ * suppliers and/or its licensors. The Materials are protected by worldwide
+ * copyright and trade secret laws and treaty provisions. No part of the
+ * Materials may be used, copied, reproduced, modified, published, uploaded,
+ * posted, transmitted, distributed, or disclosed in any way without NXP's prior
+ * express written permission.
  *
- * THE FILE IS DISTRIBUTED AS-IS, WITHOUT WARRANTY OF ANY KIND, AND THE
- * IMPLIED WARRANTIES OF MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE
- * ARE EXPRESSLY DISCLAIMED.  The License provides additional details about
- * this warranty disclaimer.
+ * No license under any patent, copyright, trade secret or other intellectual
+ * property right is granted to or conferred upon you by disclosure or delivery
+ * of the Materials, either expressly, by implication, inducement, estoppel or
+ * otherwise. Any license under such intellectual property rights must be
+ * express and approved by NXP in writing.
  *
  */
 /************************************************************************
@@ -1384,6 +1389,8 @@ typedef PACK_START struct _tlvbuf_max_mgmt_ie {
 #define PROTOCOL_WPA2_MIXED 40
 /** WPA3 SAE */
 #define PROTOCOL_WPA3_SAE 0x100
+/** OWE */
+#define PROTOCOL_OWE 0x200
 /* Bitmap for unicast/bcast cipher type */
 /** None */
 #define CIPHER_NONE 0
@@ -1466,6 +1473,8 @@ typedef PACK_START struct _tlvbuf_group_rekey_timer {
 #define KEY_MGMT_PSK 0x02
 /** Key_mgmt_sae */
 #define KEY_MGMT_SAE 0x400
+/** Key_mgmt_owe */
+#define KEY_MGMT_OWE 0x200
 /** Key_mgmt_eap */
 #define KEY_MGMT_EAP 0x01
 /** Key_mgmt_psk_sha256 */
@@ -2380,27 +2389,12 @@ typedef PACK_START struct _apcmdbuf_pmf_params {
 /** TLV : Region Domain Code */
 #define MRVL_REGION_DOMAIN_CODE_TLV_ID (PROPRIETARY_TLV_BASE_ID + 0xAB) // 0x01ab
 
-#ifdef RX_PACKET_COALESCE
-#define MRVL_RX_PKT_COAL_TLV_ID (PROPRIETARY_TLV_BASE_ID + 0xC9)
-#endif
-
 /** TLV : Tx beacon rate */
 #define MRVL_TX_BEACON_RATE_TLV_ID (PROPRIETARY_TLV_BASE_ID + 288) // 0x0220
 
 /** TLV : start/stop sending inband frames */
 #define NXP_6E_INBAND_FRAMES_TLV_ID (PROPRIETARY_TLV_BASE_ID + 345) // 0x0159
 
-#ifdef RX_PACKET_COALESCE
-/** RX packet coalesce tlv */
-typedef PACK_START struct _tlvbuf_rx_pkt_coal_t {
-	/** Header */
-	TLVHEADER;
-	/** threshold for rx packets */
-	t_u32 rx_pkt_count;
-	/** timeout for rx coalescing timer */
-	t_u16 delay;
-} PACK_END tlvbuf_rx_pkt_coal_t;
-#endif
 #define MRVL_AP_WMM_PARAM_TLV_ID (PROPRIETARY_TLV_BASE_ID + 0xD0)
 
 /** TLV : TDLS Extended Capability  */
