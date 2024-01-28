@@ -5,18 +5,23 @@
  *
  * Copyright 2011-2022 NXP
  *
- * This software file (the File) is distributed by NXP
- * under the terms of the GNU General Public License Version 2, June 1991
- * (the License).  You may use, redistribute and/or modify the File in
- * accordance with the terms and conditions of the License, a copy of which
- * is available by writing to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA or on the
- * worldwide web at http://www.gnu.org/licenses/old-licenses/gpl-2.0.txt.
+ * NXP CONFIDENTIAL
+ * The source code contained or described herein and all documents related to
+ * the source code (Materials) are owned by NXP, its
+ * suppliers and/or its licensors. Title to the Materials remains with NXP,
+ * its suppliers and/or its licensors. The Materials contain
+ * trade secrets and proprietary and confidential information of NXP, its
+ * suppliers and/or its licensors. The Materials are protected by worldwide
+ * copyright and trade secret laws and treaty provisions. No part of the
+ * Materials may be used, copied, reproduced, modified, published, uploaded,
+ * posted, transmitted, distributed, or disclosed in any way without NXP's prior
+ * express written permission.
  *
- * THE FILE IS DISTRIBUTED AS-IS, WITHOUT WARRANTY OF ANY KIND, AND THE
- * IMPLIED WARRANTIES OF MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE
- * ARE EXPRESSLY DISCLAIMED.  The License provides additional details about
- * this warranty disclaimer.
+ * No license under any patent, copyright, trade secret or other intellectual
+ * property right is granted to or conferred upon you by disclosure or delivery
+ * of the Materials, either expressly, by implication, inducement, estoppel or
+ * otherwise. Any license under such intellectual property rights must be
+ * express and approved by NXP in writing.
  *
  */
 /************************************************************************
@@ -854,7 +859,16 @@ typedef struct _mlan_ds_11ax_txop_cmd {
 typedef struct _mlan_ds_11ax_txomi_cmd {
 	/* 11ax spec 9.2.4.6a.2 OM Control 12 bits. Bit 0 to bit 11 */
 	t_u16 omi;
-} mlan_ds_11ax_txomi_cmd, *pmlan_ds_11ax_txomi_cmd;
+	/* tx option
+	 * 0: send OMI in QoS NULL; 1: send OMI in QoS data; 0xFF: set OMI in
+	 * both
+	 */
+	t_u8 tx_option;
+	/* if OMI is sent in QoS data, specify the number of consecutive data
+	 * packets containing the OMI
+	 */
+	t_u8 num_data_pkts;
+} __ATTRIB_PACK__ mlan_ds_11ax_txomi_cmd, *pmlan_ds_11ax_txomi_cmd;
 
 /** Type definition of mlan_ds_11ax_toltime_cmd for MLAN_OID_11AX_CMD_CFG */
 typedef struct _mlan_ds_11ax_toltime_cmd {
@@ -2926,6 +2940,68 @@ typedef struct _eth_priv_mgmt_frame_tx {
 /** frame tx ioctl number */
 #define FRAME_TX_IOCTL (SIOCDEVPRIVATE + 12)
 
+/** TLV ID for multi chan info */
+#define MULTI_CHAN_INFO_TLV_ID (PROPRIETARY_TLV_BASE_ID + 0xb7)
+/** TLV ID for multi chan group info */
+#define MULTI_CHAN_GROUP_INFO_TLV_ID (PROPRIETARY_TLV_BASE_ID + 0xb8)
+/** BSS number mask */
+#define BSS_NUM_MASK 0xf
+
+typedef struct _eth_priv_multi_chan_cfg {
+	/** Channel Time in us*/
+	t_u32 channel_time;
+	/** Buffer Weight */
+	t_u8 buffer_weight;
+	/** tlv len */
+	t_u16 tlv_len;
+	/** TLV Buffer */
+	t_u8 tlv_buf[];
+} __ATTRIB_PACK__ eth_priv_multi_chan_cfg;
+
+typedef struct _eth_priv_drcs_cfg {
+	/** Channel Index*/
+	t_u16 chan_idx;
+	/** Channel time (in TU) for chan_idx*/
+	t_u8 chantime;
+	/** Channel swith time (in TU) for chan_idx*/
+	t_u8 switchtime;
+	/** Undoze time (in TU) for chan_idx*/
+	t_u8 undozetime;
+	/** Rx traffic control scheme when channel switch*/
+	/** only valid for GC/STA interface*/
+	t_u8 mode;
+} __ATTRIB_PACK__ eth_priv_drcs_cfg;
+
+typedef struct _ChannelBandInfo {
+	Band_Config_t bandcfg;
+	t_u8 chan_num;
+} __ATTRIB_PACK__ ChannelBandInfo;
+
+typedef struct _MrvlIETypes_multi_chan_group_info_t {
+	/** Header */
+	MrvlIEtypesHeader_t header;
+	t_u8 chan_group_id;
+	t_u8 chan_buff_weight;
+	ChannelBandInfo chan_band_info;
+	t_u32 channel_time;
+	t_u32 reserved;
+	union {
+		t_u8 sdio_func_num;
+		t_u8 usb_epnum;
+	} __ATTRIB_PACK__ hid_num;
+	t_u8 num_intf;
+	t_u8 bss_type_numlist[];
+} __ATTRIB_PACK__ MrvlIEtypes_multi_chan_group_info_t;
+
+typedef struct _MrvlIETypes_multi_chan_info_t {
+	/** Header */
+	MrvlIEtypesHeader_t header;
+	/** multi channel operation status */
+	t_u16 status;
+	/** Tlv buffer */
+	t_u8 tlv_buffer[];
+} __ATTRIB_PACK__ MrvlIEtypes_multi_chan_info_t;
+
 /** Type definition of mlan_ds_gpio_tsf_latch */
 typedef struct _mlan_ds_gpio_tsf_latch {
 	/**clock sync Mode */
@@ -3003,16 +3079,6 @@ typedef struct _dfs_repeater {
 	/** 1 on and 0 off */
 	t_u16 mode;
 } dfs_repeater;
-
-#ifdef RX_PACKET_COALESCE
-/** RX packet coalesce tlv */
-typedef struct _tlvbuf_rx_pkt_coal_t {
-	/** threshold for rx packets */
-	t_u32 rx_pkt_count;
-	/** timeout for rx coalescing timer */
-	t_u16 delay;
-} tlvbuf_rx_pkt_coal_t;
-#endif
 
 /** Maximum SSID length */
 #define MAX_SSID_LENGTH 32
@@ -3246,6 +3312,7 @@ typedef struct _mlan_ds_ch_load {
 	t_s16 noise;
 	t_u16 rx_quality;
 	t_u16 duration;
+	t_u16 cca_th;
 } mlan_ds_ch_load;
 
 /** channel statictics */

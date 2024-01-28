@@ -3,21 +3,29 @@
  * @brief Program to send AP commands to the driver/firmware of the uAP
  *         driver.
  *
+ * Usage: uaputl.exe [-option params]
+ * or		uaputl.exe [command] [params]
+ *
  *
  * Copyright 2008-2022 NXP
  *
- * This software file (the File) is distributed by NXP
- * under the terms of the GNU General Public License Version 2, June 1991
- * (the License).  You may use, redistribute and/or modify the File in
- * accordance with the terms and conditions of the License, a copy of which
- * is available by writing to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA or on the
- * worldwide web at http://www.gnu.org/licenses/old-licenses/gpl-2.0.txt.
+ * NXP CONFIDENTIAL
+ * The source code contained or described herein and all documents related to
+ * the source code (Materials) are owned by NXP, its
+ * suppliers and/or its licensors. Title to the Materials remains with NXP,
+ * its suppliers and/or its licensors. The Materials contain
+ * trade secrets and proprietary and confidential information of NXP, its
+ * suppliers and/or its licensors. The Materials are protected by worldwide
+ * copyright and trade secret laws and treaty provisions. No part of the
+ * Materials may be used, copied, reproduced, modified, published, uploaded,
+ * posted, transmitted, distributed, or disclosed in any way without NXP's prior
+ * express written permission.
  *
- * THE FILE IS DISTRIBUTED AS-IS, WITHOUT WARRANTY OF ANY KIND, AND THE
- * IMPLIED WARRANTIES OF MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE
- * ARE EXPRESSLY DISCLAIMED.  The License provides additional details about
- * this warranty disclaimer.
+ * No license under any patent, copyright, trade secret or other intellectual
+ * property right is granted to or conferred upon you by disclosure or delivery
+ * of the Materials, either expressly, by implication, inducement, estoppel or
+ * otherwise. Any license under such intellectual property rights must be
+ * express and approved by NXP in writing.
  *
  */
 /****************************************************************************
@@ -118,6 +126,7 @@ static int is_protocol_valid(int protocol)
 	case PROTOCOL_WPA2:
 	case PROTOCOL_WPA2_MIXED:
 	case PROTOCOL_WPA3_SAE:
+	case PROTOCOL_OWE:
 		ret = UAP_SUCCESS;
 		break;
 	default:
@@ -494,7 +503,7 @@ t_u8 parse_domain_file(char *country, int band,
 
 	fp = fopen("config/80211d_domain.conf", "r");
 	if (fp == NULL) {
-		printf("File opening Error\n");
+		printf("File (config/80211d_domain.conf) opening Error\n");
 		return UAP_FAILURE;
 	}
 
@@ -970,7 +979,11 @@ static int apcmd_band_steering(int argc, char *argv[])
 	strncpy(ifr.ifr_ifrn.ifrn_name, dev_name, IFNAMSIZ - 1);
 	ifr.ifr_ifru.ifru_data = (void *)&param;
 	/* Perform ioctl */
-	ioctl(sockfd, UAP_IOCTL_CMD, &ifr);
+	if (ioctl(sockfd, UAP_IOCTL_CMD, &ifr)) {
+		printf("ERR:Cannot send cmd\n");
+		close(sockfd);
+		return UAP_FAILURE;
+	}
 
 	if (argc) {
 		printf("Set Successfull\n");
@@ -1070,7 +1083,11 @@ static int apcmd_beacon_stuck_detect(int argc, char *argv[])
 	ifr.ifr_ifru.ifru_data = (void *)&param;
 
 	/* Perform ioctl */
-	ioctl(sockfd, UAP_IOCTL_CMD, &ifr);
+	if (ioctl(sockfd, UAP_IOCTL_CMD, &ifr)) {
+		printf("ERR:Cannot send cmd\n");
+		close(sockfd);
+		return UAP_FAILURE;
+	}
 
 	if (argc) {
 		printf("Set Successfull\n");
@@ -4255,6 +4272,9 @@ static void print_protocol(t_u16 protocol)
 	case PROTOCOL_WPA3_SAE:
 		printf("PROTOCOL = WPA3 SAE \n");
 		break;
+	case PROTOCOL_OWE:
+		printf("PROTOCOL = OWE \n");
+		break;
 	default:
 		printf("Unknown PROTOCOL: 0x%x \n", protocol);
 		break;
@@ -4666,7 +4686,8 @@ static int apcmd_sys_config_profile(int argc, char *argv[])
 					}
 					if ((protocol == PROTOCOL_WPA2) ||
 					    (protocol == PROTOCOL_WPA2_MIXED) ||
-					    (protocol == PROTOCOL_WPA3_SAE)) {
+					    (protocol == PROTOCOL_WPA3_SAE) ||
+					    (protocol == PROTOCOL_OWE)) {
 						if (enable_11n != -1) {
 							if (is_cipher_valid_with_11n(
 								    pwkcipher_wpa2,
@@ -4746,7 +4767,8 @@ static int apcmd_sys_config_profile(int argc, char *argv[])
 						uap_cpu_to_le16(tlv->protocol);
 					if (protocol &
 					    (PROTOCOL_WPA | PROTOCOL_WPA2 |
-					     PROTOCOL_WPA3_SAE)) {
+					     PROTOCOL_WPA3_SAE |
+					     PROTOCOL_OWE)) {
 						tlvbuf_akmp *tlv_akmp = NULL;
 						/* Append a new TLV */
 						tlv_len = sizeof(tlvbuf_akmp);
@@ -4779,6 +4801,10 @@ static int apcmd_sys_config_profile(int argc, char *argv[])
 						    PROTOCOL_WPA3_SAE) {
 							tlv_akmp->key_mgmt =
 								KEY_MGMT_SAE;
+						} else if (protocol &
+							   PROTOCOL_OWE) {
+							tlv_akmp->key_mgmt =
+								KEY_MGMT_OWE;
 						} else {
 							tlv_akmp->key_mgmt =
 								KEY_MGMT_PSK;
@@ -7574,7 +7600,7 @@ int check_sys_config(t_u8 *buf, t_u16 len)
 		}
 	}
 	if ((protocol == PROTOCOL_WPA2) || (protocol == PROTOCOL_WPA2_MIXED) ||
-	    (protocol == PROTOCOL_WPA3_SAE)) {
+	    (protocol == PROTOCOL_WPA3_SAE) || (protocol == PROTOCOL_OWE)) {
 		if (is_cipher_valid(pairwise_cipher_wpa2, group_cipher) !=
 		    UAP_SUCCESS) {
 			printf("ERR:Wrong group cipher and WPA2 pairwise cipher combination!\n");
@@ -8114,7 +8140,8 @@ int check_bss_config(t_u8 *buf)
 	}
 	if ((bss_config->protocol == PROTOCOL_WPA2) ||
 	    (bss_config->protocol == PROTOCOL_WPA2_MIXED) ||
-	    (bss_config->protocol == PROTOCOL_WPA3_SAE)) {
+	    (bss_config->protocol == PROTOCOL_WPA3_SAE) ||
+	    (bss_config->protocol == PROTOCOL_OWE)) {
 		if (is_cipher_valid(bss_config->wpa_cfg.pairwise_cipher_wpa2,
 				    bss_config->wpa_cfg.group_cipher) !=
 		    UAP_SUCCESS) {
@@ -9060,7 +9087,8 @@ static int parse_bss_config(int argc, char *argv[], bss_config_t *bss)
 					}
 					if ((protocol == PROTOCOL_WPA2) ||
 					    (protocol == PROTOCOL_WPA2_MIXED) ||
-					    (protocol == PROTOCOL_WPA3_SAE)) {
+					    (protocol == PROTOCOL_WPA3_SAE) ||
+					    (protocol == PROTOCOL_OWE)) {
 						if (enable_11n != -1) {
 							if (is_cipher_valid_with_11n(
 								    pwkcipher_wpa2,
@@ -10104,6 +10132,9 @@ static void print_bss_config(bss_config_t *buf)
 		printf("PWE derivation = %d\n", buf->pwe_derivation);
 		printf("Transition Disable = %d\n", buf->transition_disable);
 		break;
+	case 4:
+		printf("AUTHMODE = OWE\n");
+		break;
 	case 255:
 		printf("AUTHMODE = Auto (open and shared key)\n");
 		break;
@@ -10132,6 +10163,9 @@ static void print_bss_config(bss_config_t *buf)
 		break;
 	case PROTOCOL_WPA3_SAE:
 		printf("PROTOCOL = WPA3 SAE \n");
+		break;
+	case PROTOCOL_OWE:
+		printf("PROTOCOL = OWE \n");
 		break;
 	default:
 		printf("Unknown PROTOCOL: 0x%x \n", buf->protocol);
@@ -10207,7 +10241,8 @@ static void print_bss_config(bss_config_t *buf)
 			break;
 		}
 	}
-	if (buf->protocol & (PROTOCOL_WPA2 | PROTOCOL_WPA3_SAE)) {
+	if (buf->protocol &
+	    (PROTOCOL_WPA2 | PROTOCOL_WPA3_SAE | PROTOCOL_OWE)) {
 		switch (buf->wpa_cfg.pairwise_cipher_wpa2) {
 		case CIPHER_TKIP:
 			printf("PwkCipherWPA2 = TKIP\n");
@@ -12453,10 +12488,6 @@ static command_table ap_command[] = {
 	 "\tSet/get uAP priority table for AMPDU/AMSDU."},
 	{"addbareject", apcmd_addbareject, "\tSet/get uAP addbareject table."},
 	{"sys_cfg_11n", apcmd_sys_cfg_11n, "\tSet/get uAP 802.11n parameters."},
-#ifdef RX_PACKET_COALESCE
-	{"rxpktcoal_cfg", apcmd_rx_pkt_coalesce,
-	 "\tSet/get RX Packet coalesing paramterts."},
-#endif
 	{"httxbfcfg", apcmd_sys_cfg_tx_bf, "\tSet/get uAP TX BF parameters."},
 	{"httxcfg", apcmd_sys_cfg_ht_tx, "\t\tSet/get uAP HT Tx parameters."},
 	{"vhtcfg", apcmd_sys_cfg_vht, "\t\tSet/get uAP VHT parameters."},
@@ -12756,7 +12787,8 @@ int is_input_valid(valid_inputs cmd, int argc, char *argv[])
 		if (argc == 2) {
 			if (A2HEXDECIMAL(argv[1]) &
 			    ~(KEY_MGMT_PSK | KEY_MGMT_PSK_SHA256 |
-			      KEY_MGMT_EAP | KEY_MGMT_NONE | KEY_MGMT_SAE)) {
+			      KEY_MGMT_EAP | KEY_MGMT_NONE | KEY_MGMT_OWE |
+			      KEY_MGMT_SAE)) {
 				printf("ERR: Invalid AKM suite\n");
 				ret = UAP_FAILURE;
 			}
@@ -13158,8 +13190,9 @@ int is_input_valid(valid_inputs cmd, int argc, char *argv[])
 		} else {
 			if ((ISDIGIT(argv[0]) == 0) ||
 			    ((atoi(argv[0]) != 0) && (atoi(argv[0]) != 1) &&
-			     (atoi(argv[0]) != 3) && (atoi(argv[0]) != 255))) {
-				printf("ERR:Illegal AUTHMODE parameter %s. Must be either '0','1','3' or 255''.\n",
+			     (atoi(argv[0]) != 3) && (atoi(argv[0]) != 4) &&
+			     (atoi(argv[0]) != 255))) {
+				printf("ERR:Illegal AUTHMODE parameter %s. Must be either '0','1','3','4' or 255''.\n",
 				       argv[0]);
 				ret = UAP_FAILURE;
 			}
@@ -13615,6 +13648,9 @@ void print_auth(tlvbuf_auth_mode *tlv)
 		printf("PWE derivation = %d\n", tlv->PWE_derivation);
 		printf("Transition Disable = %d\n", tlv->transition_disable);
 		break;
+	case 4:
+		printf("AUTHMODE = OWE\n");
+		break;
 	case 255:
 		printf("AUTHMODE = Auto (open and shared key)\n");
 		break;
@@ -13685,6 +13721,9 @@ void print_pwk_cipher(tlvbuf_pwk_cipher *tlv)
 		break;
 	case PROTOCOL_WPA3_SAE:
 		printf("Protocol WPA3_SAE : ");
+		break;
+	case PROTOCOL_OWE:
+		printf("Protocol OWE : ");
 		break;
 	default:
 		printf("Unknown Protocol 0x%x\n", tlv->protocol);
@@ -13870,10 +13909,6 @@ void print_tlv(t_u8 *buf, t_u16 len)
 	tlvbuf_htcap_t *ht_cap_tlv;
 	tlvbuf_htinfo_t *ht_info_tlv;
 	tlvbuf_2040_coex *coex_2040_tlv;
-
-#ifdef RX_PACKET_COALESCE
-	tlvbuf_rx_pkt_coal_t *rx_pkt_coal_tlv;
-#endif
 
 #if DEBUG
 	uap_printf(MSG_DEBUG, "tlv total len=%d\n", len);
@@ -14474,15 +14509,6 @@ void print_tlv(t_u8 *buf, t_u16 len)
 				       wmm_para_tlv->wmm_para.ac_params[AC_VO]
 					       .tx_op_limit));
 			break;
-#ifdef RX_PACKET_COALESCE
-		case MRVL_RX_PKT_COAL_TLV_ID:
-			rx_pkt_coal_tlv = (tlvbuf_rx_pkt_coal_t *)pcurrent_tlv;
-			printf("RX packet coalesce threshold=%d\n",
-			       uap_le32_to_cpu(rx_pkt_coal_tlv->rx_pkt_count));
-			printf("RX packet coalesce timeout in msec=%d\n",
-			       uap_le16_to_cpu(rx_pkt_coal_tlv->delay));
-			break;
-#endif
 		default:
 			break;
 		}

@@ -2,21 +2,28 @@
  *
  * @brief Program to control parameters in the mlandriver
  *
+ * Usage: mlanutl mlanX cmd [...]
+ *
  *
  * Copyright 2011-2022 NXP
  *
- * This software file (the File) is distributed by NXP
- * under the terms of the GNU General Public License Version 2, June 1991
- * (the License).  You may use, redistribute and/or modify the File in
- * accordance with the terms and conditions of the License, a copy of which
- * is available by writing to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA or on the
- * worldwide web at http://www.gnu.org/licenses/old-licenses/gpl-2.0.txt.
+ * NXP CONFIDENTIAL
+ * The source code contained or described herein and all documents related to
+ * the source code (Materials) are owned by NXP, its
+ * suppliers and/or its licensors. Title to the Materials remains with NXP,
+ * its suppliers and/or its licensors. The Materials contain
+ * trade secrets and proprietary and confidential information of NXP, its
+ * suppliers and/or its licensors. The Materials are protected by worldwide
+ * copyright and trade secret laws and treaty provisions. No part of the
+ * Materials may be used, copied, reproduced, modified, published, uploaded,
+ * posted, transmitted, distributed, or disclosed in any way without NXP's prior
+ * express written permission.
  *
- * THE FILE IS DISTRIBUTED AS-IS, WITHOUT WARRANTY OF ANY KIND, AND THE
- * IMPLIED WARRANTIES OF MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE
- * ARE EXPRESSLY DISCLAIMED.  The License provides additional details about
- * this warranty disclaimer.
+ * No license under any patent, copyright, trade secret or other intellectual
+ * property right is granted to or conferred upon you by disclosure or delivery
+ * of the Materials, either expressly, by implication, inducement, estoppel or
+ * otherwise. Any license under such intellectual property rights must be
+ * express and approved by NXP in writing.
  *
  */
 /************************************************************************
@@ -128,6 +135,8 @@ char mod_conv_a_2x2[6][35] = {
 #endif
 
 #define MAX_CH_LOAD_DURATION 10
+#define CCA_THREHOLD_MAX 120
+#define CCA_THREHOLD_MIN 1
 
 static int process_version(int argc, char *argv[]);
 static int process_verext(int argc, char *argv[]);
@@ -160,11 +169,10 @@ static int process_min_ba_threshold_cfg(int argc, char *argv[]);
 static int process_txwatchdog(int argc, char *argv[]);
 static int process_getuuid(int argc, char *argv[]);
 
+static int process_multi_chan_cfg(int argc, char *argv[]);
+static int process_multi_chan_policy(int argc, char *argv[]);
+static int process_drcs_time_slicing_cfg(int argc, char *argv[]);
 static int process_dot11_txrx(int argc, char *argv[]);
-#ifdef RX_PACKET_COALESCE
-static int process_rx_pkt_coalesce_cfg(int argc, char *argv[]);
-static void print_rx_packet_coalesc_help(void);
-#endif
 static int process_bandcfg(int argc, char *argv[]);
 static int process_delba(int argc, char *argv[]);
 static int process_rejectaddbareq(int argc, char *argv[]);
@@ -302,7 +310,6 @@ static int process_sdio_mpa_ctrl(int argc, char *argv[]);
 #endif
 static int process_sleep_params(int argc, char *argv[]);
 static int process_net_monitor(int argc, char *argv[]);
-static int process_monitor_mode(int argc, char *argv[]);
 static int process_dfs_testing(int argc, char *argv[]);
 static int process_clear_nop(int argc, char *argv[]);
 static int process_nop_list(int argc, char *argv[]);
@@ -547,7 +554,6 @@ struct command_node command_list[] = {
 #endif
 	{"sleepparams", process_sleep_params},
 	{"netmon", process_net_monitor},
-	{"monitormode", process_monitor_mode},
 	{"dfstesting", process_dfs_testing},
 	{"clear_nop", process_clear_nop},
 	{"nop_list", process_nop_list},
@@ -577,9 +583,9 @@ struct command_node command_list[] = {
 #ifdef SDIO
 	{"sdcmd53rw", process_sdcmd53rw},
 #endif
-#ifdef RX_PACKET_COALESCE
-	{"rxpktcoal_cfg", process_rx_pkt_coalesce_cfg},
-#endif
+	{"mc_cfg", process_multi_chan_cfg},
+	{"mc_policy", process_multi_chan_policy},
+	{"mc_cfg_ext", process_drcs_time_slicing_cfg},
 #ifdef WIFI_DIRECT_SUPPORT
 	{"cfg_noa", process_cfg_noa_opp_ps},
 	{"cfg_opp_ps", process_cfg_noa_opp_ps},
@@ -756,9 +762,7 @@ static char *usage[] = {
 #ifndef OPCHAN
 	"         wwscfg",
 #endif
-#ifdef RX_PACKET_COALESCE
-	"         rxpktcoal_cfg",
-#endif
+	"         mc_cfg", "         mc_policy", "         mc_cfg_ext",
 	"         get_sensor_temp", "         channel_switch",
 	"         indrstcfg", "         dfs_offload",
 
@@ -3547,10 +3551,18 @@ static int process_11axcmdcfg(int argc, char *argv[])
 	prefix_len += strlen(CMD_NXP) + strlen(argv[2]);
 	action = *(t_u32 *)(buffer + prefix_len);
 	if (action == MLAN_ACT_SET) {
-		if (argv[4] == 0) {
-			printf("Invalid OBSSNBRU tolerance time: Valid range[1..3600]\n");
-			free(buffer);
-			return MLAN_STATUS_FAILURE;
+		if (atoi(argv[3]) == MLAN_11AXCMD_CFG_ID_OBSSNBRU_TOLTIME) {
+			if (argv[4] == 0) {
+				printf("Invalid OBSSNBRU tolerance time: Valid range[1..3600]\n");
+				free(buffer);
+				return MLAN_STATUS_FAILURE;
+			}
+		} else if ((atoi(argv[3]) == MLAN_11AXCMD_CFG_ID_TX_OMI) &&
+			   (argv[5] != 0)) {
+			if ((strcmp(argv[5], "1") == 0) ||
+			    (strcmp(argv[5], "0xFF") == 0)) {
+				printf("Please make transmission of data packet (ping, fast ping or iperf)\n");
+			}
 		}
 	}
 	if (action == MLAN_ACT_GET) {
@@ -3599,6 +3611,15 @@ static int process_11axcmdcfg(int argc, char *argv[])
 		case MLAN_11AXCMD_TXOMI_SUBID:
 			printf("tx OMI: 0x%x\n", axcmd->param.txomi_cfg.omi &
 							 MASK_11AX_OM_CONTROL);
+			if (axcmd->param.txomi_cfg.tx_option == 0x0) {
+				printf("tx Option: %d, number of tx data packets = %d\n",
+				       axcmd->param.txomi_cfg.tx_option,
+				       axcmd->param.txomi_cfg.num_data_pkts);
+			} else {
+				printf("tx Option: %d or 0xFF, number of tx data packets = %d\n",
+				       axcmd->param.txomi_cfg.tx_option,
+				       axcmd->param.txomi_cfg.num_data_pkts);
+			}
 			break;
 		case MLAN_11AXCMD_OBSS_TOLTIME_SUBID:
 			if (axcmd->param.toltime_cfg.tol_time > 3600 ||
@@ -5557,8 +5578,20 @@ static int process_cloud_keep_alive(int argc, char *argv[])
 					if (strncmp(pos, cmdname,
 						    strlen(cmdname)) == 0) {
 						name_found = 1;
-						mac2raw(pos + strlen(cmdname),
+						ret = mac2raw(
+							pos + strlen(cmdname),
 							keep_alive->dst_mac);
+						if (ret !=
+						    MLAN_STATUS_SUCCESS) {
+							printf("ERR: %s Address \n",
+							       ret == MLAN_STATUS_FAILURE ?
+								       "Invalid MAC" :
+								       ret == MAC_BROADCAST ?
+								       "Broadcast" :
+								       "Multicast");
+							fclose(fp);
+							goto error;
+						}
 						break;
 					}
 				}
@@ -5576,8 +5609,20 @@ static int process_cloud_keep_alive(int argc, char *argv[])
 					if (strncmp(pos, cmdname,
 						    strlen(cmdname)) == 0) {
 						name_found = 1;
-						mac2raw(pos + strlen(cmdname),
+						ret = mac2raw(
+							pos + strlen(cmdname),
 							keep_alive->src_mac);
+						if (ret !=
+						    MLAN_STATUS_SUCCESS) {
+							printf("ERR: %s Address \n",
+							       ret == MLAN_STATUS_FAILURE ?
+								       "Invalid MAC" :
+								       ret == MAC_BROADCAST ?
+								       "Broadcast" :
+								       "Multicast");
+							fclose(fp);
+							goto error;
+						}
 						break;
 					}
 				}
@@ -5692,6 +5737,7 @@ static int process_cloud_keep_alive(int argc, char *argv[])
 			keep_alive->pkt_len, ' ');
 	}
 
+error:
 	if (buffer)
 		free(buffer);
 	if (cmd)
@@ -11129,18 +11175,22 @@ static int process_host_tdls_config(int argc, char *argv[])
 			tlv_len_supp_chan = sizeof(tlvbuf_SupportedChannels_t);
 			cmd_len += tlv_len_supp_chan;
 		} else if (strncmp(args[0], "FirstChannelNo", 14) == 0) {
-			supp_chan->subband[no_of_supp_chan_sub_band].start_chan =
-				atoi(args[1]);
+			if (supp_chan)
+				supp_chan->subband[no_of_supp_chan_sub_band]
+					.start_chan = atoi(args[1]);
 		} else if (strcmp(args[0], "NumberofSubBandChannels") == 0) {
-			supp_chan->subband[no_of_supp_chan_sub_band].num_chans =
-				atoi(args[1]);
-			no_of_supp_chan_sub_band++;
-			tlv_len_supp_chan +=
-				sizeof(IEEEtypes_SupportChan_Subband_t);
-			supp_chan->length +=
-				sizeof(IEEEtypes_SupportChan_Subband_t);
-			cmd_len += sizeof(IEEEtypes_SupportChan_Subband_t);
-			endian_convert_tlv_header_out(supp_chan);
+			if (supp_chan) {
+				supp_chan->subband[no_of_supp_chan_sub_band]
+					.num_chans = atoi(args[1]);
+				no_of_supp_chan_sub_band++;
+				tlv_len_supp_chan +=
+					sizeof(IEEEtypes_SupportChan_Subband_t);
+				supp_chan->length +=
+					sizeof(IEEEtypes_SupportChan_Subband_t);
+				cmd_len +=
+					sizeof(IEEEtypes_SupportChan_Subband_t);
+				endian_convert_tlv_header_out(supp_chan);
+			}
 		} else if (strcmp(args[0], "SupportedRegulatoryClasses") == 0) {
 			/* Append a new TLV */
 			reg_class =
@@ -11149,19 +11199,25 @@ static int process_host_tdls_config(int argc, char *argv[])
 			reg_class->tag = TLV_TYPE_REGULATORY_CLASSES;
 			cmd_len += tlv_len_reg_class;
 		} else if (strcmp(args[0], "CurrentRegulatoryClass") == 0) {
-			reg_class->regulatory_class.cur_regulatory_class =
-				atoi(args[1]);
-			reg_class->length = 1;
-		} else if (strcmp(args[0], "NumofRegulatoryClasses") == 0) {
-			num_of_regulatory_class = atoi(args[1]);
-			reg_class->length += num_of_regulatory_class;
-			cmd_len += num_of_regulatory_class;
-			endian_convert_tlv_header_out(reg_class);
-		} else if (strcmp(args[0], "ListOfRegulatoryClasses") == 0) {
-			for (i = 0; i < num_of_regulatory_class; i++)
+			if (reg_class) {
 				reg_class->regulatory_class
-					.regulatory_classes_list[i] =
-					(t_u8)A2HEXDECIMAL(args[i + 1]);
+					.cur_regulatory_class = atoi(args[1]);
+				reg_class->length = 1;
+			}
+		} else if (strcmp(args[0], "NumofRegulatoryClasses") == 0) {
+			if (reg_class) {
+				num_of_regulatory_class = atoi(args[1]);
+				reg_class->length += num_of_regulatory_class;
+				cmd_len += num_of_regulatory_class;
+				endian_convert_tlv_header_out(reg_class);
+			}
+		} else if (strcmp(args[0], "ListOfRegulatoryClasses") == 0) {
+			if (reg_class) {
+				for (i = 0; i < num_of_regulatory_class; i++)
+					reg_class->regulatory_class
+						.regulatory_classes_list[i] =
+						(t_u8)A2HEXDECIMAL(args[i + 1]);
+			}
 		}
 	}
 	/* adjust for size of action and tlv_len, capInfo */
@@ -11377,29 +11433,40 @@ static int process_tdls_setinfo(int argc, char *argv[])
 			cmd_len += tlv_len;
 			endian_convert_tlv_header_out(tlv_ht_cap);
 		} else if (strcmp(args[0], "HTCapabilityInfo") == 0) {
-			tlv_ht_cap->ht_cap.ht_cap_info =
-				(t_u16)A2HEXDECIMAL(args[1]);
-			tlv_ht_cap->ht_cap.ht_cap_info =
-				cpu_to_le16(tlv_ht_cap->ht_cap.ht_cap_info);
+			if (tlv_ht_cap) {
+				tlv_ht_cap->ht_cap.ht_cap_info =
+					(t_u16)A2HEXDECIMAL(args[1]);
+				tlv_ht_cap->ht_cap.ht_cap_info = cpu_to_le16(
+					tlv_ht_cap->ht_cap.ht_cap_info);
+			}
 		} else if (strcmp(args[0], "AMPDUParam") == 0) {
-			tlv_ht_cap->ht_cap.ampdu_param =
-				(t_u8)A2HEXDECIMAL(args[1]);
+			if (tlv_ht_cap)
+				tlv_ht_cap->ht_cap.ampdu_param =
+					(t_u8)A2HEXDECIMAL(args[1]);
 		} else if (strcmp(args[0], "SupportedMCSSet") == 0) {
-			for (i = 0; i < MCS_SET_LEN; i++)
-				tlv_ht_cap->ht_cap.supported_mcs_set[i] =
-					(t_u8)A2HEXDECIMAL(args[i + 1]);
+			if (tlv_ht_cap) {
+				for (i = 0; i < MCS_SET_LEN; i++)
+					tlv_ht_cap->ht_cap.supported_mcs_set[i] =
+						(t_u8)A2HEXDECIMAL(args[i + 1]);
+			}
 		} else if (strcmp(args[0], "HTExtCapability") == 0) {
-			tlv_ht_cap->ht_cap.ht_ext_cap =
-				(t_u16)A2HEXDECIMAL(args[1]);
-			tlv_ht_cap->ht_cap.ht_ext_cap =
-				cpu_to_le16(tlv_ht_cap->ht_cap.ht_ext_cap);
+			if (tlv_ht_cap) {
+				tlv_ht_cap->ht_cap.ht_ext_cap =
+					(t_u16)A2HEXDECIMAL(args[1]);
+				tlv_ht_cap->ht_cap.ht_ext_cap = cpu_to_le16(
+					tlv_ht_cap->ht_cap.ht_ext_cap);
+			}
 		} else if (strcmp(args[0], "TxBfCapability") == 0) {
-			tlv_ht_cap->ht_cap.tx_bf_cap =
-				(t_u32)A2HEXDECIMAL(args[1]);
-			tlv_ht_cap->ht_cap.tx_bf_cap =
-				cpu_to_le32(tlv_ht_cap->ht_cap.tx_bf_cap);
+			if (tlv_ht_cap) {
+				tlv_ht_cap->ht_cap.tx_bf_cap =
+					(t_u32)A2HEXDECIMAL(args[1]);
+				tlv_ht_cap->ht_cap.tx_bf_cap = cpu_to_le32(
+					tlv_ht_cap->ht_cap.tx_bf_cap);
+			}
 		} else if (strcmp(args[0], "AntennaSel") == 0) {
-			tlv_ht_cap->ht_cap.asel = (t_u8)A2HEXDECIMAL(args[1]);
+			if (tlv_ht_cap)
+				tlv_ht_cap->ht_cap.asel =
+					(t_u8)A2HEXDECIMAL(args[1]);
 		} else if (strcmp(args[0], "HTInformation") == 0) {
 			/* Append a new TLV */
 			tlv_ht_info = (tlvbuf_HTInfo_t *)(buffer + cmd_len);
@@ -11410,27 +11477,37 @@ static int process_tdls_setinfo(int argc, char *argv[])
 			cmd_len += tlv_len;
 			endian_convert_tlv_header_out(tlv_ht_info);
 		} else if (strcmp(args[0], "PrimaryChannel") == 0) {
-			tlv_ht_info->ht_info.pri_chan = A2HEXDECIMAL(args[1]);
+			if (tlv_ht_info)
+				tlv_ht_info->ht_info.pri_chan =
+					A2HEXDECIMAL(args[1]);
 		} else if (strcmp(args[0], "Field2") == 0) {
-			tlv_ht_info->ht_info.field2 = A2HEXDECIMAL(args[1]);
+			if (tlv_ht_info)
+				tlv_ht_info->ht_info.field2 =
+					A2HEXDECIMAL(args[1]);
 		} else if (strcmp(args[0], "Field3") == 0) {
-			tlv_ht_info->ht_info.field3 =
-				(t_u16)A2HEXDECIMAL(args[1]);
-			tlv_ht_info->ht_info.field3 =
-				cpu_to_le16(tlv_ht_info->ht_info.field3);
-		} else if (strcmp(args[0], "Field4") == 0) {
-			tlv_ht_info->ht_info.field4 =
-				(t_u16)A2HEXDECIMAL(args[1]);
-			tlv_ht_info->ht_info.field4 =
-				cpu_to_le16(tlv_ht_info->ht_info.field4);
-		} else if (strcmp(args[0], "BasicMCSSet") == 0) {
-			if ((arg_num - 1) != MCS_SET_LEN) {
-				printf("Incorrect number of arguments for BasicMCSSet.\n");
-				goto done;
+			if (tlv_ht_info) {
+				tlv_ht_info->ht_info.field3 =
+					(t_u16)A2HEXDECIMAL(args[1]);
+				tlv_ht_info->ht_info.field3 = cpu_to_le16(
+					tlv_ht_info->ht_info.field3);
 			}
-			for (i = 0; i < MCS_SET_LEN; i++)
-				tlv_ht_info->ht_info.basic_mcs_set[i] =
-					(t_u8)A2HEXDECIMAL(args[i + 1]);
+		} else if (strcmp(args[0], "Field4") == 0) {
+			if (tlv_ht_info) {
+				tlv_ht_info->ht_info.field4 =
+					(t_u16)A2HEXDECIMAL(args[1]);
+				tlv_ht_info->ht_info.field4 = cpu_to_le16(
+					tlv_ht_info->ht_info.field4);
+			}
+		} else if (strcmp(args[0], "BasicMCSSet") == 0) {
+			if (tlv_ht_info) {
+				if ((arg_num - 1) != MCS_SET_LEN) {
+					printf("Incorrect number of arguments for BasicMCSSet.\n");
+					goto done;
+				}
+				for (i = 0; i < MCS_SET_LEN; i++)
+					tlv_ht_info->ht_info.basic_mcs_set[i] =
+						(t_u8)A2HEXDECIMAL(args[i + 1]);
+			}
 		} else if (strcmp(args[0], "2040BSSCoex") == 0) {
 			tlvbuf_2040BSSCo_t *tlv = NULL;
 			/* Append a new TLV */
@@ -11487,7 +11564,8 @@ static int process_tdls_setinfo(int argc, char *argv[])
 			cmd_len += sizeof(t_u16);
 			akm_count = (t_u16)atoi(args[1]);
 			akm_count = cpu_to_le16(akm_count);
-			memcpy(ptr, &akm_count, sizeof(t_u16));
+			if (ptr)
+				memcpy(ptr, &akm_count, sizeof(t_u16));
 		} else if (strncmp(args[0], "AKMSuite", 8) == 0) {
 			if (akm_index > MAX_AKM_SUITE_COUNT) {
 				printf("AKMSuite exceeds max count\n");
@@ -11502,8 +11580,10 @@ static int process_tdls_setinfo(int argc, char *argv[])
 			for (i = 0; i < AKM_SUITE_LEN; i++) {
 				akm_suite[i] = (t_u8)A2HEXDECIMAL(args[i + 1]);
 			}
-			memcpy((t_u8 *)(ptr + (akm_index * AKM_SUITE_LEN)),
-			       akm_suite, AKM_SUITE_LEN);
+			if (ptr)
+				memcpy((t_u8 *)(ptr +
+						(akm_index * AKM_SUITE_LEN)),
+				       akm_suite, AKM_SUITE_LEN);
 			akm_index++;
 			akm_offset = akm_index * AKM_SUITE_LEN;
 		} else if (strcmp(args[0], "RSNCapability") == 0) {
@@ -11546,8 +11626,10 @@ static int process_tdls_setinfo(int argc, char *argv[])
 			      akm_offset + sizeof(t_u16) + sizeof(t_u16);
 			for (i = 0; i < PMKID_LEN; i++)
 				pmkid[i] = (t_u8)A2HEXDECIMAL(args[i + 1]);
-			memcpy((t_u8 *)(ptr + (pmkid_index * PMKID_LEN)), pmkid,
-			       PMKID_LEN);
+			if (ptr)
+				memcpy((t_u8 *)(ptr +
+						(pmkid_index * PMKID_LEN)),
+				       pmkid, PMKID_LEN);
 			pmkid_index++;
 			tlv_len_rsn += PMKID_LEN;
 			cmd_len += PMKID_LEN;
@@ -11565,18 +11647,22 @@ static int process_tdls_setinfo(int argc, char *argv[])
 			tlv_len_supp_chan = sizeof(tlvbuf_SupportedChannels_t);
 			cmd_len += tlv_len_supp_chan;
 		} else if (strncmp(args[0], "FirstChannelNo", 14) == 0) {
-			supp_chan->subband[no_of_supp_chan_sub_band].start_chan =
-				atoi(args[1]);
+			if (supp_chan)
+				supp_chan->subband[no_of_supp_chan_sub_band]
+					.start_chan = atoi(args[1]);
 		} else if (strcmp(args[0], "NumberofSubBandChannels") == 0) {
-			supp_chan->subband[no_of_supp_chan_sub_band].num_chans =
-				atoi(args[1]);
-			no_of_supp_chan_sub_band++;
-			tlv_len_supp_chan +=
-				sizeof(IEEEtypes_SupportChan_Subband_t);
-			supp_chan->length +=
-				sizeof(IEEEtypes_SupportChan_Subband_t);
-			cmd_len += sizeof(IEEEtypes_SupportChan_Subband_t);
-			endian_convert_tlv_header_out(supp_chan);
+			if (supp_chan) {
+				supp_chan->subband[no_of_supp_chan_sub_band]
+					.num_chans = atoi(args[1]);
+				no_of_supp_chan_sub_band++;
+				tlv_len_supp_chan +=
+					sizeof(IEEEtypes_SupportChan_Subband_t);
+				supp_chan->length +=
+					sizeof(IEEEtypes_SupportChan_Subband_t);
+				cmd_len +=
+					sizeof(IEEEtypes_SupportChan_Subband_t);
+				endian_convert_tlv_header_out(supp_chan);
+			}
 		} else if (strcmp(args[0], "SupportedRegulatoryClasses") == 0) {
 			/* Append a new TLV */
 			reg_class =
@@ -11585,19 +11671,25 @@ static int process_tdls_setinfo(int argc, char *argv[])
 			reg_class->tag = TLV_TYPE_REGULATORY_CLASSES;
 			cmd_len += tlv_len_reg_class;
 		} else if (strcmp(args[0], "CurrentRegulatoryClass") == 0) {
-			reg_class->regulatory_class.cur_regulatory_class =
-				atoi(args[1]);
-			reg_class->length = 1;
-		} else if (strcmp(args[0], "NumofRegulatoryClasses") == 0) {
-			num_of_regulatory_class = atoi(args[1]);
-			reg_class->length += num_of_regulatory_class;
-			cmd_len += num_of_regulatory_class;
-			endian_convert_tlv_header_out(reg_class);
-		} else if (strcmp(args[0], "ListOfRegulatoryClasses") == 0) {
-			for (i = 0; i < num_of_regulatory_class; i++)
+			if (reg_class) {
 				reg_class->regulatory_class
-					.regulatory_classes_list[i] =
-					(t_u8)A2HEXDECIMAL(args[i + 1]);
+					.cur_regulatory_class = atoi(args[1]);
+				reg_class->length = 1;
+			}
+		} else if (strcmp(args[0], "NumofRegulatoryClasses") == 0) {
+			if (reg_class) {
+				num_of_regulatory_class = atoi(args[1]);
+				reg_class->length += num_of_regulatory_class;
+				cmd_len += num_of_regulatory_class;
+				endian_convert_tlv_header_out(reg_class);
+			}
+		} else if (strcmp(args[0], "ListOfRegulatoryClasses") == 0) {
+			if (reg_class) {
+				for (i = 0; i < num_of_regulatory_class; i++)
+					reg_class->regulatory_class
+						.regulatory_classes_list[i] =
+						(t_u8)A2HEXDECIMAL(args[i + 1]);
+			}
 		} else if (strcmp(args[0], "CountryInfo") == 0) {
 			/* Append a new TLV */
 			domain = (tlvbuf_DomainParamSet_t *)(buffer + cmd_len);
@@ -11618,23 +11710,32 @@ static int process_tdls_setinfo(int argc, char *argv[])
 				if (country[i] > 'Z')
 					country[i] = country[i] - 'a' + 'A';
 			}
-			memset(domain->country_code, ' ',
-			       sizeof(domain->country_code));
-			memcpy(domain->country_code, country, strlen(country));
+			if (domain) {
+				memset(domain->country_code, ' ',
+				       sizeof(domain->country_code));
+				memcpy(domain->country_code, country,
+				       strlen(country));
+			}
 		} else if (strncmp(args[0], "FirstChannel", 12) == 0) {
-			domain->sub_band[no_of_sub_band].first_chan =
-				atoi(args[1]);
+			if (domain)
+				domain->sub_band[no_of_sub_band].first_chan =
+					atoi(args[1]);
 		} else if (strncmp(args[0], "NumberofChannels", 16) == 0) {
-			domain->sub_band[no_of_sub_band].no_of_chan =
-				atoi(args[1]);
+			if (domain)
+				domain->sub_band[no_of_sub_band].no_of_chan =
+					atoi(args[1]);
 		} else if (strncmp(args[0], "TxPower", 7) == 0) {
-			domain->sub_band[no_of_sub_band].max_tx_pwr =
-				atoi(args[1]);
-			no_of_sub_band++;
-			domain->length += sizeof(IEEEtypes_SubbandSet_t);
-			tlv_len_domain += sizeof(IEEEtypes_SubbandSet_t);
-			cmd_len += sizeof(IEEEtypes_SubbandSet_t);
-			endian_convert_tlv_header_out(domain);
+			if (domain) {
+				domain->sub_band[no_of_sub_band].max_tx_pwr =
+					atoi(args[1]);
+				no_of_sub_band++;
+				domain->length +=
+					sizeof(IEEEtypes_SubbandSet_t);
+				tlv_len_domain +=
+					sizeof(IEEEtypes_SubbandSet_t);
+				cmd_len += sizeof(IEEEtypes_SubbandSet_t);
+				endian_convert_tlv_header_out(domain);
+			}
 		} else if (strcmp(args[0], "VHTCapability") == 0) {
 			/* Append a new TLV */
 			tlv_vht_cap = (tlvbuf_VHTCap_t *)(buffer + cmd_len);
@@ -11645,30 +11746,48 @@ static int process_tdls_setinfo(int argc, char *argv[])
 			cmd_len += tlv_len;
 			endian_convert_tlv_header_out(tlv_vht_cap);
 		} else if (strcmp(args[0], "VHTCapabilityInfo") == 0) {
-			tlv_vht_cap->vht_cap.vht_cap_info =
-				(t_u32)A2HEXDECIMAL(args[1]);
-			tlv_vht_cap->vht_cap.vht_cap_info =
-				cpu_to_le16(tlv_vht_cap->vht_cap.vht_cap_info);
+			if (tlv_vht_cap) {
+				tlv_vht_cap->vht_cap.vht_cap_info =
+					(t_u32)A2HEXDECIMAL(args[1]);
+				tlv_vht_cap->vht_cap.vht_cap_info = cpu_to_le16(
+					tlv_vht_cap->vht_cap.vht_cap_info);
+			}
 		} else if (strcmp(args[0], "RxMCSMap") == 0) {
-			tlv_vht_cap->vht_cap.mcs_sets.rx_mcs_map =
-				(t_u16)A2HEXDECIMAL(args[1]);
-			tlv_vht_cap->vht_cap.mcs_sets.rx_mcs_map = cpu_to_le16(
-				tlv_vht_cap->vht_cap.mcs_sets.rx_mcs_map);
+			if (tlv_vht_cap) {
+				tlv_vht_cap->vht_cap.mcs_sets.rx_mcs_map =
+					(t_u16)A2HEXDECIMAL(args[1]);
+				tlv_vht_cap->vht_cap.mcs_sets.rx_mcs_map =
+					cpu_to_le16(
+						tlv_vht_cap->vht_cap.mcs_sets
+							.rx_mcs_map);
+			}
 		} else if (strcmp(args[0], "TxMCSMap") == 0) {
-			tlv_vht_cap->vht_cap.mcs_sets.tx_mcs_map =
-				(t_u16)A2HEXDECIMAL(args[1]);
-			tlv_vht_cap->vht_cap.mcs_sets.tx_mcs_map = cpu_to_le16(
-				tlv_vht_cap->vht_cap.mcs_sets.tx_mcs_map);
+			if (tlv_vht_cap) {
+				tlv_vht_cap->vht_cap.mcs_sets.tx_mcs_map =
+					(t_u16)A2HEXDECIMAL(args[1]);
+				tlv_vht_cap->vht_cap.mcs_sets.tx_mcs_map =
+					cpu_to_le16(
+						tlv_vht_cap->vht_cap.mcs_sets
+							.tx_mcs_map);
+			}
 		} else if (strcmp(args[0], "RxMaxRate") == 0) {
-			tlv_vht_cap->vht_cap.mcs_sets.rx_max_rate =
-				(t_u16)A2HEXDECIMAL(args[1]);
-			tlv_vht_cap->vht_cap.mcs_sets.rx_max_rate = cpu_to_le16(
-				tlv_vht_cap->vht_cap.mcs_sets.rx_max_rate);
+			if (tlv_vht_cap) {
+				tlv_vht_cap->vht_cap.mcs_sets.rx_max_rate =
+					(t_u16)A2HEXDECIMAL(args[1]);
+				tlv_vht_cap->vht_cap.mcs_sets.rx_max_rate =
+					cpu_to_le16(
+						tlv_vht_cap->vht_cap.mcs_sets
+							.rx_max_rate);
+			}
 		} else if (strcmp(args[0], "TxMaxRate") == 0) {
-			tlv_vht_cap->vht_cap.mcs_sets.tx_max_rate =
-				(t_u16)A2HEXDECIMAL(args[1]);
-			tlv_vht_cap->vht_cap.mcs_sets.tx_max_rate = cpu_to_le16(
-				tlv_vht_cap->vht_cap.mcs_sets.tx_max_rate);
+			if (tlv_vht_cap) {
+				tlv_vht_cap->vht_cap.mcs_sets.tx_max_rate =
+					(t_u16)A2HEXDECIMAL(args[1]);
+				tlv_vht_cap->vht_cap.mcs_sets.tx_max_rate =
+					cpu_to_le16(
+						tlv_vht_cap->vht_cap.mcs_sets
+							.tx_max_rate);
+			}
 		} else if (strcmp(args[0], "VHTOper") == 0) {
 			/* Append a new TLV */
 			tlv_vht_oper = (tlvbuf_VHTOpra_t *)(buffer + cmd_len);
@@ -11679,19 +11798,26 @@ static int process_tdls_setinfo(int argc, char *argv[])
 			cmd_len += tlv_len;
 			endian_convert_tlv_header_out(tlv_vht_oper);
 		} else if (strcmp(args[0], "ChanWidth") == 0) {
-			tlv_vht_oper->chan_width = A2HEXDECIMAL(args[1]);
+			if (tlv_vht_oper)
+				tlv_vht_oper->chan_width =
+					A2HEXDECIMAL(args[1]);
 		} else if (strcmp(args[0], "ChanCF1") == 0) {
-			tlv_vht_oper->chan_cf1 = A2HEXDECIMAL(args[1]);
+			if (tlv_vht_oper)
+				tlv_vht_oper->chan_cf1 = A2HEXDECIMAL(args[1]);
 		} else if (strcmp(args[0], "ChanCF2") == 0) {
-			tlv_vht_oper->chan_cf2 = (t_u16)A2HEXDECIMAL(args[1]);
+			if (tlv_vht_oper)
+				tlv_vht_oper->chan_cf2 =
+					(t_u16)A2HEXDECIMAL(args[1]);
 		} else if (strcmp(args[0], "BasicMCSMap") == 0) {
-			if ((arg_num - 1) != VHT_MCS_MAP_LEN) {
-				printf("Incorrect number of arguments for BasicMCSMap.\n");
-				goto done;
+			if (tlv_vht_oper) {
+				if ((arg_num - 1) != VHT_MCS_MAP_LEN) {
+					printf("Incorrect number of arguments for BasicMCSMap.\n");
+					goto done;
+				}
+				for (i = 0; i < VHT_MCS_MAP_LEN; i++)
+					tlv_vht_oper->basic_mcs_map[i] =
+						(t_u8)A2HEXDECIMAL(args[i + 1]);
 			}
-			for (i = 0; i < VHT_MCS_MAP_LEN; i++)
-				tlv_vht_oper->basic_mcs_map[i] =
-					(t_u8)A2HEXDECIMAL(args[i + 1]);
 		}
 	}
 	/* adjust for size of action and tlv_len, capInfo */
@@ -12371,12 +12497,6 @@ static int process_tdls_link_status(int argc, char *argv[])
 					       "None");
 				printf("\t Key Lifetime = %d ms\n\t",
 				       link_ptr->key_lifetime);
-				if (link_ptr->key_length > BUFFER_LENGTH) {
-					printf("Error: key length %d, exceeds max buffer length %d\n",
-					       link_ptr->key_length,
-					       BUFFER_LENGTH);
-					goto done;
-				}
 				hexdump("Key", ((t_u8 *)link_ptr->key),
 					link_ptr->key_length, ' ');
 				curr_link_len += sizeof(t_u32) + sizeof(t_u8) +
@@ -14329,8 +14449,6 @@ static int process_hal_phy_cfg(int argc, char *argv[])
 
 	if (ret == MLAN_STATUS_SUCCESS) {
 		printf("Config sucessfully set.\n");
-	} else {
-		printf("ERR:Could not set the configuration.\n");
 	}
 
 done:
@@ -14340,6 +14458,8 @@ done:
 		free(buffer);
 	if (line)
 		free(line);
+	if (cmd)
+		free(cmd);
 	return MLAN_STATUS_SUCCESS;
 }
 
@@ -15768,7 +15888,7 @@ static int process_mcast_tx(int argc, char *argv[])
 done:
 	if (buffer)
 		free(buffer);
-	if (sockFd)
+	if (sockFd >= 0)
 		close(sockFd);
 	return ret;
 }
@@ -16100,7 +16220,7 @@ static int process_ch_load(int argc, char *argv[])
 	struct timespec req = {0}, rem = {0};
 
 	/* Check arguments */
-	if (argc > 4 || argc < 3) {
+	if (argc > 5 || argc < 3) {
 		printf("ERR:Incorrect number of arguments.\n");
 		printf("Syntax: ./mlanutl uap0 getchload\n");
 		printf("Syntax: ./mlanutl mlan0 getchload\n");
@@ -16121,13 +16241,22 @@ static int process_ch_load(int argc, char *argv[])
 		(mlan_ds_ch_load *)(buffer + strlen(CMD_NXP) + strlen(argv[2]));
 	memset(cl_cfg, 0, sizeof(mlan_ds_ch_load));
 	cl_cfg->action = ACTION_GET;
-	if (argc == 4)
+	if (argc == 4 || argc == 5)
 		cl_cfg->duration = atoi(argv[3]);
 	else
 		cl_cfg->duration = MAX_CH_LOAD_DURATION;
 	if (cl_cfg->duration > MAX_CH_LOAD_DURATION || cl_cfg->duration < 1)
 		cl_cfg->duration = MAX_CH_LOAD_DURATION;
-	printf("action=%d duration: %d\n", cl_cfg->action, cl_cfg->duration);
+	if (argc == 5) {
+		cl_cfg->cca_th = atoi(argv[4]);
+		if (cl_cfg->cca_th > CCA_THREHOLD_MAX ||
+		    cl_cfg->cca_th < CCA_THREHOLD_MIN) {
+			printf("ERR: threshold value not in range (1 to 120)\n");
+			goto done;
+		}
+	}
+	printf("action=%d duration: %d cca_th: %d\n", cl_cfg->action,
+	       cl_cfg->duration, cl_cfg->cca_th);
 
 	/* Send command */
 	cmd = (struct eth_priv_cmd *)malloc(sizeof(struct eth_priv_cmd));
@@ -17419,27 +17548,173 @@ static int process_fwmacaddr(int argc, char *argv[])
 	return MLAN_STATUS_SUCCESS;
 }
 
-#ifdef RX_PACKET_COALESCE
-static void print_rx_packet_coalesc_help()
-{
-	printf("\nUSAGE: rxpktcoal_cfg [PKT-THRESHOLD] [TIMEOUT]\n\n");
-	printf("OPTIONS:");
-	printf("PKT-THRESHOLD: count after which packets would be sent to host. Valid values 1-7\n");
-	printf("\tTIMEOUT: Time after which packets would be sent to host Valid values 1-4\n");
-	printf("\tCoalescing is disabled if both or either of PKT-THRESHOLD or TIMEOUT is zero\n\n");
-	printf("\tEmpty - Get current packet coalescing settings\n");
-}
-static int process_rx_pkt_coalesce_cfg(int argc, char *argv[])
+/**
+ *  @brief Set/Get mlanX channel time and buffer weight
+ *  @param argc   Number of arguments
+ *  @param argv   A pointer to arguments array
+ *  @return     MLAN_STATUS_SUCCESS--success, otherwise--fail
+ */
+static int process_multi_chan_cfg(int argc, char *argv[])
 {
 	t_u8 *buffer = NULL;
 	struct eth_priv_cmd *cmd = NULL;
 	struct ifreq ifr;
-	tlvbuf_rx_pkt_coal_t *rx_pkt_info;
+	eth_priv_multi_chan_cfg *multi_chan_info;
+	MrvlIEtypes_multi_chan_info_t *pmc_info = NULL;
+	MrvlIEtypes_multi_chan_group_info_t *pmc_grp_info = NULL;
+	MrvlIEtypesHeader_t *tlv = NULL;
+	t_u32 interfaces = 0;
+	t_u16 tlv_type, tlv_len;
+	int tlv_buf_left = 0, num_intf = 0, bss_type = 0, bss_num = 0;
 	int ret = MLAN_STATUS_SUCCESS;
 
-	if ((argc != 3) && (argc != 5)) {
-		printf("ERR:Invalid no. of arguments\n");
-		print_rx_packet_coalesc_help();
+	if ((argc < 3) || (argc > 4)) {
+		printf("ERR:Invalid arguments\n");
+		return MLAN_STATUS_FAILURE;
+	}
+
+	buffer = (t_u8 *)malloc(BUFFER_LENGTH);
+	if (!buffer) {
+		printf("ERR:Cannot allocate buffer for command!\n");
+		return MLAN_STATUS_FAILURE;
+	}
+
+	cmd = (struct eth_priv_cmd *)malloc(sizeof(struct eth_priv_cmd));
+	if (!cmd) {
+		printf("ERR:Cannot allocate buffer for command!\n");
+		free(buffer);
+		return MLAN_STATUS_FAILURE;
+	}
+
+	/* Fill up buffer */
+#ifdef USERSPACE_32BIT_OVER_KERNEL_64BIT
+	memset(cmd, 0, sizeof(struct eth_priv_cmd));
+	memcpy(&cmd->buf, &buffer, sizeof(buffer));
+#else
+	cmd->buf = buffer;
+#endif
+	cmd->used_len = 0;
+	cmd->total_len = BUFFER_LENGTH;
+	prepare_buffer(buffer, argv[2], 0, NULL);
+
+	multi_chan_info = (eth_priv_multi_chan_cfg *)(buffer + strlen(CMD_NXP) +
+						      strlen(argv[2]));
+
+	if (argc > 3) { /* SET operation */
+		multi_chan_info->channel_time = atoi(argv[3]);
+		multi_chan_info->buffer_weight = 1;
+	}
+
+	/* Perform IOCTL */
+	memset(&ifr, 0, sizeof(struct ifreq));
+	strncpy(ifr.ifr_ifrn.ifrn_name, dev_name, strlen(dev_name));
+	ifr.ifr_ifru.ifru_data = (void *)cmd;
+
+	if ((ioctl(sockfd, MLAN_ETH_PRIV, &ifr)) < 0) {
+		perror("mlanutl");
+		fprintf(stderr, "mlanutl: %s fail\n", argv[2]);
+		ret = MLAN_STATUS_FAILURE;
+		goto done;
+	}
+
+	if (argc == 3) { /* GET operation */
+		multi_chan_info = (eth_priv_multi_chan_cfg *)(buffer);
+		printf("Channel time = %dus\n", multi_chan_info->channel_time);
+		printf("Buffer weight = %d\n", multi_chan_info->buffer_weight);
+		if (multi_chan_info->tlv_len) {
+			pmc_info = (MrvlIEtypes_multi_chan_info_t *)
+					   multi_chan_info->tlv_buf;
+			tlv_buf_left = multi_chan_info->tlv_len;
+			if (tlv_buf_left <
+				    (int)sizeof(
+					    MrvlIEtypes_multi_chan_info_t) ||
+			    le16_to_cpu(pmc_info->header.type) !=
+				    MULTI_CHAN_INFO_TLV_ID) {
+				printf("Invalid TLV in command response!\n");
+				goto done;
+			}
+			tlv_buf_left = le16_to_cpu(pmc_info->header.len) -
+				       sizeof(pmc_info->status);
+			printf("Status = %s\n", le16_to_cpu(pmc_info->status) ?
+							"Active" :
+							"Inactive");
+			tlv = (MrvlIEtypesHeader_t *)pmc_info->tlv_buffer;
+			while (tlv_buf_left >=
+			       (int)sizeof(MrvlIEtypesHeader_t)) {
+				tlv_type = le16_to_cpu(tlv->type);
+				tlv_len = le16_to_cpu(tlv->len);
+				if ((sizeof(MrvlIEtypesHeader_t) + tlv_len) >
+				    (unsigned int)tlv_buf_left) {
+					printf("wrong tlv: tlvLen=%d, tlvBufLeft=%d\n",
+					       tlv_len, tlv_buf_left);
+					break;
+				}
+				if (tlv_type != MULTI_CHAN_GROUP_INFO_TLV_ID) {
+					printf("wrong tlv type:0x%x\n",
+					       tlv_type);
+					break;
+				}
+				pmc_grp_info =
+					(MrvlIEtypes_multi_chan_group_info_t *)
+						tlv;
+				printf("Multi-channel Info: GroupID=%d\n\tChan=%d, Numintf=%d\n",
+				       pmc_grp_info->chan_group_id,
+				       pmc_grp_info->chan_band_info.chan_num,
+				       pmc_grp_info->num_intf);
+				num_intf = pmc_grp_info->num_intf;
+				for (interfaces = 0;
+				     interfaces < (t_u32)num_intf;
+				     interfaces++) {
+					bss_type =
+						pmc_grp_info->bss_type_numlist
+							[interfaces] >>
+						4;
+					bss_num = pmc_grp_info->bss_type_numlist
+							  [interfaces] &
+						  BSS_NUM_MASK;
+					printf("\tintf%d: bss_type=%d bss_num=%d\n",
+					       interfaces, bss_type, bss_num);
+#ifdef USB
+					printf("\tUSB endpoint = %d\n",
+					       pmc_grp_info->hid_num.usb_epnum);
+#endif
+				}
+				tlv_buf_left -=
+					(sizeof(MrvlIEtypesHeader_t) + tlv_len);
+				tlv = (MrvlIEtypesHeader_t
+					       *)((t_u8 *)tlv + tlv_len +
+						  sizeof(MrvlIEtypesHeader_t));
+			}
+		}
+	} else {
+		printf("Channel time set successfully.\n");
+	}
+
+done:
+	if (buffer)
+		free(buffer);
+	if (cmd)
+		free(cmd);
+
+	return ret;
+}
+
+/**
+ *  @brief Set/Get mlanX multi_channel policy
+ *  @param argc   Number of arguments
+ *  @param argv   A pointer to arguments array
+ *  @return     MLAN_STATUS_SUCCESS--success, otherwise--fail
+ */
+static int process_multi_chan_policy(int argc, char *argv[])
+{
+	t_u8 *buffer = NULL;
+	struct eth_priv_cmd *cmd = NULL;
+	struct ifreq ifr;
+	t_u16 data = 0;
+	int ret = MLAN_STATUS_SUCCESS;
+
+	if ((argc < 3) || (argc > 4)) {
+		printf("ERR:Invalid arguments\n");
 		return MLAN_STATUS_FAILURE;
 	}
 
@@ -17480,12 +17755,11 @@ static int process_rx_pkt_coalesce_cfg(int argc, char *argv[])
 	}
 
 	if (argc == 3) { /* GET operation */
-		rx_pkt_info = (tlvbuf_rx_pkt_coal_t *)(buffer);
-		printf("RX packet coalesce configuraion:\n");
-		printf("Packet threshold=%d\n", rx_pkt_info->rx_pkt_count);
-		printf("Timeout=%dms\n", rx_pkt_info->delay);
+		data = *((t_u16 *)buffer);
+		printf("Multi-Channel Policy: %s\n",
+		       (data) ? "Enabled" : "Disabled");
 	} else {
-		printf("RX packet coalesce configuration set successfully.\n");
+		printf("Multi-Channel Policy Setting successful!\n");
 	}
 
 done:
@@ -17496,7 +17770,119 @@ done:
 
 	return ret;
 }
+
+/**
+ *  @brief Set/Get mlanX drcs time slicing parameters
+ *  @param argc   Number of arguments
+ *  @param argv   A pointer to arguments array
+ *  @return     MLAN_STATUS_SUCCESS--success, otherwise--fail
+ */
+static int process_drcs_time_slicing_cfg(int argc, char *argv[])
+{
+	t_u8 *buffer = NULL;
+	struct eth_priv_cmd *cmd = NULL;
+	struct ifreq ifr;
+	eth_priv_drcs_cfg *drcs_cfg;
+	t_u8 data[8], i;
+	int ret = MLAN_STATUS_SUCCESS;
+
+	if (!((argc == 3) || (argc == 7) || (argc == 11))) {
+		printf("ERR:Invalid arguments\n");
+		return MLAN_STATUS_FAILURE;
+	}
+	if (argc > 3) {
+		for (i = 3; i < argc; i++) {
+			data[i - 3] = a2hex_or_atoi(argv[i]);
+		}
+		if (!(data[0] > 0 && data[1] > 0 && data[2] > 0)) {
+			printf("ERR:Invalid arguments! time should be more than zero !\n");
+			return MLAN_STATUS_FAILURE;
+		}
+		if (data[3] > 0x01) {
+			printf("ERR:Invalid arguments! Mode only can be set bit0 !\n");
+			return MLAN_STATUS_FAILURE;
+		}
+		/* Set the same parameters for two channels*/
+		if (0x7 == argc) {
+			if (!(data[2] < data[1])) {
+				printf("ERR:Invalid arguments! Undozetime should be less than other channel's switchtime!\n");
+				return MLAN_STATUS_FAILURE;
+			}
+		} else {
+			if (!(data[4] > 0 && data[5] > 0 && data[6] > 0)) {
+				printf("ERR:Invalid arguments! time should be more than zero !\n");
+				return MLAN_STATUS_FAILURE;
+			}
+			if (!(data[2] < data[5] && data[6] < data[1])) {
+				printf("ERR:Invalid arguments! Undozetime should be less than other channel's switchtime!\n");
+				return MLAN_STATUS_FAILURE;
+			}
+			if (data[7] > 0x01) {
+				printf("ERR:Invalid arguments! Mode only can be set bit0 !\n");
+				return MLAN_STATUS_FAILURE;
+			}
+		}
+	}
+
+	buffer = (t_u8 *)malloc(BUFFER_LENGTH);
+	if (!buffer) {
+		printf("ERR:Cannot allocate buffer for command!\n");
+		return MLAN_STATUS_FAILURE;
+	}
+	prepare_buffer(buffer, argv[2], (argc - 3), &argv[3]);
+
+	cmd = (struct eth_priv_cmd *)malloc(sizeof(struct eth_priv_cmd));
+	if (!cmd) {
+		printf("ERR:Cannot allocate buffer for command!\n");
+		free(buffer);
+		return MLAN_STATUS_FAILURE;
+	}
+
+	/* Fill up buffer */
+#ifdef USERSPACE_32BIT_OVER_KERNEL_64BIT
+	memset(cmd, 0, sizeof(struct eth_priv_cmd));
+	memcpy(&cmd->buf, &buffer, sizeof(buffer));
+#else
+	cmd->buf = buffer;
 #endif
+	cmd->used_len = 0;
+	cmd->total_len = BUFFER_LENGTH;
+
+	/* Perform IOCTL */
+	memset(&ifr, 0, sizeof(struct ifreq));
+	strncpy(ifr.ifr_ifrn.ifrn_name, dev_name, strlen(dev_name));
+	ifr.ifr_ifru.ifru_data = (void *)cmd;
+
+	if ((ioctl(sockfd, MLAN_ETH_PRIV, &ifr)) < 0) {
+		perror("mlanutl");
+		fprintf(stderr, "mlanutl: %s fail\n", argv[2]);
+		ret = MLAN_STATUS_FAILURE;
+		goto done;
+	}
+
+	if (argc == 3) { /* GET operation */
+		drcs_cfg = (eth_priv_drcs_cfg *)(buffer);
+		printf("Channel index%d: chantime=%d switchtime=%d undozetime=%d mode=%d\n",
+		       (drcs_cfg->chan_idx - 1), drcs_cfg->chantime,
+		       drcs_cfg->switchtime, drcs_cfg->undozetime,
+		       drcs_cfg->mode);
+		drcs_cfg++;
+		printf("Channel index%d: chantime=%d switchtime=%d undozetime=%d mode=%d\n",
+		       (drcs_cfg->chan_idx - 1), drcs_cfg->chantime,
+		       drcs_cfg->switchtime, drcs_cfg->undozetime,
+		       drcs_cfg->mode);
+	} else {
+		printf("DRCS parameters are set successfully.\n");
+	}
+
+done:
+	if (buffer)
+		free(buffer);
+	if (cmd)
+		free(cmd);
+
+	return ret;
+}
 
 /**
  *  @brief Process regioncode configuration
@@ -18924,6 +19310,8 @@ static int process_set_get_auth_type(int argc, char *argv[])
 			printf("802.11 open system authentication\n");
 		} else if (auth_type == 3) {
 			printf("802.11 WPA3 SAE authentication\n");
+		} else if (auth_type == 4) {
+			printf("802.11 OWE authentication\n");
 		} else if (auth_type == 255) {
 			printf("Allow open system or shared key authentication\n");
 		}
@@ -20319,7 +20707,8 @@ static int get_src_rgpwr_data(FILE *src_fp, int file_size,
 		printf("fail to alloc temp buf, size=%d\n", file_size);
 		return -EFAULT;
 	}
-	if (fread(tmp_buf, sizeof(t_u8), file_size, src_fp) == 0) {
+	int fr = fread(tmp_buf, sizeof(t_u8), file_size, src_fp);
+	if (fr == 0) {
 		printf("ERR:read source image failed!\n");
 		ret = -EFAULT;
 		goto done;
@@ -21535,7 +21924,8 @@ static int process_net_monitor(int argc, char *argv[])
 	struct ifreq ifr;
 
 	/* Check if arguments are valid */
-	if ((argc != 3) && (argc != 4) && (argc != 7) && (argc != 8)) {
+	if ((argc != 3) && (argc != 4) && (argc != 7) && (argc != 5) &&
+	    (argc != 8)) {
 		printf("ERR: Invalid arguments\n");
 		ret = MLAN_STATUS_FAILURE;
 		goto done;
@@ -21583,6 +21973,12 @@ static int process_net_monitor(int argc, char *argv[])
 	memcpy(data, buffer, sizeof(data));
 	printf("Network monitor activity enabled is %d\n", data[0]);
 	printf("Network monitor filter flag is %d\n", data[1]);
+	/* no need to display channel num and band for disabling
+	 * netmon or if specific channel is not requested */
+	if ((data[0] == 0) || (data[3] == 0)) {
+		printf("\n");
+		goto done;
+	}
 	printf("802.11 band is %d\n", data[2]);
 	printf("Channel to monitor is %d\n", data[3]);
 	printf("Secondary channel bandwidth is %d\n", data[4]);
@@ -21594,72 +21990,6 @@ done:
 		free(cmd);
 
 	return ret;
-}
-
-/**
- * @brief      Set/Get monitor mode
- *
- * @param argc Number of arguments
- * @param argv Pointer to the arguments array
- *
- * @return     MLAN_STATUS_SUCCESS/MLAN_STATUS_FAILURE
- */
-static int process_monitor_mode(int argc, char *argv[])
-{
-	t_u8 *buffer = NULL;
-	struct eth_priv_cmd *cmd = NULL;
-	struct ifreq ifr;
-
-	/* Initialize buffer */
-	buffer = (t_u8 *)malloc(BUFFER_LENGTH);
-	if (!buffer) {
-		printf("ERR:Cannot allocate buffer for command!\n");
-		return MLAN_STATUS_FAILURE;
-	}
-
-	prepare_buffer(buffer, argv[2], (argc - 3), &argv[3]);
-
-	cmd = (struct eth_priv_cmd *)malloc(sizeof(struct eth_priv_cmd));
-	if (!cmd) {
-		printf("ERR:Cannot allocate buffer for command!\n");
-		free(buffer);
-		return MLAN_STATUS_FAILURE;
-	}
-
-	/* Fill up buffer */
-#ifdef USERSPACE_32BIT_OVER_KERNEL_64BIT
-	memset(cmd, 0, sizeof(struct eth_priv_cmd));
-	memcpy(&cmd->buf, &buffer, sizeof(buffer));
-#else
-	cmd->buf = buffer;
-#endif
-	cmd->used_len = 0;
-	cmd->total_len = BUFFER_LENGTH;
-
-	/* Perform IOCTL */
-	memset(&ifr, 0, sizeof(struct ifreq));
-	strncpy(ifr.ifr_ifrn.ifrn_name, dev_name, strlen(dev_name));
-	ifr.ifr_ifru.ifru_data = (void *)cmd;
-
-	if (ioctl(sockfd, MLAN_ETH_PRIV, &ifr)) {
-		perror("mlanutl");
-		fprintf(stderr, "mlanutl: monitormode fail\n");
-		if (cmd)
-			free(cmd);
-		if (buffer)
-			free(buffer);
-		return MLAN_STATUS_FAILURE;
-	}
-
-	/* Process result */
-	printf("%s\n", buffer);
-
-	if (buffer)
-		free(buffer);
-	if (cmd)
-		free(cmd);
-
-	return MLAN_STATUS_SUCCESS;
 }
 
 /**
@@ -23293,14 +23623,6 @@ static int process_cfg_noa_opp_ps(int argc, char *argv[])
 	}
 	if (argc == 3) {
 		cfg = (mlan_ds_wifi_direct_config *)buffer;
-		if (!cfg) {
-			printf("Err : Could not get P2P noa configuration\n");
-			if (cmd)
-				free(cmd);
-			if (buffer)
-				free(buffer);
-			return MLAN_STATUS_FAILURE;
-		}
 
 		if (cfg->flags & WIFI_DIRECT_NOA) {
 			printf("noa_enable : %d\n", cfg->noa_enable);
@@ -24181,11 +24503,6 @@ static int chanrpt_getValues(t_u8 chanNum, t_u16 startFreq, t_u32 duration,
 
 	pChanRptRsp = (HostCmd_DS_CHAN_RPT_RSP *)(pChanRptEvent + EVENT_ID_LEN);
 	eventLen -= EVENT_ID_LEN;
-
-	/* TSF is a t_u64, some formatted printing libs have
-	 *   trouble printing long longs, so cast and dump as bytes
-	 */
-	pByte = (t_u8 *)&pChanRptRsp->startTsf;
 
 	pByte = pChanRptRsp->tlvBuffer;
 
@@ -25287,10 +25604,15 @@ static void receive_dot11_packet(char *ifName, int protocol, int verbose)
 
 	/* Allow the socket to be reused - incase connection is closed
 	 * prematurely */
-	if (setsockopt(sock_fd, SOL_SOCKET, SO_REUSEADDR, &sockopt,
-		       sizeof sockopt) == -1) {
-		perror("setsockopt");
-		close(sock_fd);
+	if (sock_fd >= 0) {
+		if (setsockopt(sock_fd, SOL_SOCKET, SO_REUSEADDR, &sockopt,
+			       sizeof sockopt) == -1) {
+			perror("setsockopt");
+			close(sock_fd);
+			exit(EXIT_FAILURE);
+		}
+	} else {
+		perror("sock_fd");
 		exit(EXIT_FAILURE);
 	}
 
