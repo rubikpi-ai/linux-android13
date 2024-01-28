@@ -693,6 +693,7 @@ int rtw_regd_init(struct wiphy *wiphy)
 	wiphy->regulatory_flags &= ~REGULATORY_DISABLE_BEACON_HINTS;
 #endif
 
+#if 0
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 19, 0))
 	wiphy->regulatory_flags |= REGULATORY_IGNORE_STALE_KICKOFF;
 #endif
@@ -701,6 +702,9 @@ int rtw_regd_init(struct wiphy *wiphy)
 	if (rtw_regd_is_wiphy_self_managed(wiphy))
 		wiphy->regulatory_flags |= REGULATORY_WIPHY_SELF_MANAGED;
 #endif
+#endif
+	//fix country code change bug,set REGULATORY_COUNTRY_IE_IGNORE
+	wiphy->regulatory_flags |= REGULATORY_COUNTRY_IE_IGNORE;
 
 	_rtw_init_listhead(&wiphy_data->async_regd_change_list);
 	_rtw_mutex_init(&wiphy_data->async_regd_change_mutex);
