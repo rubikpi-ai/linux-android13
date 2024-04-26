@@ -38,6 +38,7 @@
 #include <linux/kfifo.h>
 #include <soc/qcom/subsystem_notif.h>
 #include <linux/pinctrl/qcom-pinctrl.h>
+#include <soc/qcom/socinfo.h>
 
 #include "../pci.h"
 
@@ -347,6 +348,8 @@
 
 #define CHECK_NTN3_VERSION_MASK (0x000000FF)
 #define NTN3_CHIP_VERSION_1 (0x00000000)
+
+#define QCS5430_SOC_ID (575)
 
 enum msm_pcie_res {
 	MSM_PCIE_RES_PARF,
@@ -6878,9 +6881,10 @@ static int msm_pcie_probe(struct platform_device *pdev)
 {
 	int ret = 0;
 	int rc_idx = -1;
-	int size, msm_id = 0;
+	int size;
+	unsigned int soc_id = 0;
 	struct msm_pcie_dev_t *pcie_dev;
-	struct device_node *of_node, *i2c_phandle, *root_node;
+	struct device_node *of_node, *i2c_phandle;
 
 	dev_info(&pdev->dev, "PCIe: %s\n", __func__);
 
@@ -6899,14 +6903,8 @@ static int msm_pcie_probe(struct platform_device *pdev)
 		goto out;
 
 	if ( 1 == rc_idx) {
-		root_node = of_find_node_by_path("/");
-		ret = of_property_read_u32_index(root_node, "qcom,msm-id", 0, &msm_id);
-		if (ret < 0) {
-			dev_err(&pdev->dev, "Device tree not successfully parsed \n");
-			goto out;
-		}
-
-		if (msm_id != 0x1f2) {
+		soc_id = socinfo_get_id();
+		if (soc_id == QCS5430_SOC_ID) {
 			dev_info(&pdev->dev, "QCS5430 does not have PICe1  break %s\n", __func__);
 			goto out;
 		}
