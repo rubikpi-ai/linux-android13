@@ -410,12 +410,6 @@ enum msm_pcie_irq_event {
 enum msm_pcie_gpio {
 	MSM_PCIE_GPIO_PERST,
 	MSM_PCIE_GPIO_WAKE,
-	MSM_PCIE_GPIO_NTN_PWR,
-	MSM_PCIE_GPIO_8211_PWR,
-	MSM_PCIE_GPIO_8521_PWR,
-	MSM_PCIE_GPIO_M2_PWR,
-	MSM_PCIE_GPIO_USB_HUB_PWR,
-	MSM_PCIE_GPIO_USB_HUB_RST,
 	MSM_PCIE_GPIO_EP,
 	MSM_PCIE_MAX_GPIO
 };
@@ -576,7 +570,6 @@ struct msm_pcie_gpio_info_t {
 	uint32_t on;
 	uint32_t init;
 	bool required;
-	uint32_t delay_ms;
 };
 
 /* voltage regulator info structrue */
@@ -1188,17 +1181,11 @@ static struct msm_pcie_vreg_info_t msm_pcie_vreg_info[MSM_PCIE_MAX_VREG] = {
 };
 
 /* GPIOs */
-/* name  num  out  on  init  required  delay_ms */
+/* name  num  out  on  init  required*/
 static struct msm_pcie_gpio_info_t msm_pcie_gpio_info[MSM_PCIE_MAX_GPIO] = {
-	{"perst-gpio", 0, 1, 0, 0, 1, 0},
-	{"wake-gpio", 0, 0, 0, 0, 0, 0},
-	{"ntn-pwr-enable-gpio", 0, 1, 0, 1, 0, 0},
-	{"eth8211-pwr-enable-gpio", 0, 1, 0, 1, 0, 0},
-	{"eth8521-pwr-enable-gpio", 0, 1, 0, 1, 0, 0},
-	{"m2-pwr-enable-gpio", 0, 1, 0, 1, 0, 0},
-	{"pcie-usb-hub-power-gpio", 0, 1, 0, 1, 0, 100},
-	{"pcie-usb-hub-ponreset-gpio", 0, 1, 0, 1, 0, 50},
-	{"qcom,ep-gpio", 0, 1, 1, 0, 0, 0}
+	{"perst-gpio", 0, 1, 0, 0, 1},
+	{"wake-gpio", 0, 0, 0, 0, 0},
+	{"qcom,ep-gpio", 0, 1, 1, 0, 0}
 };
 
 /* resets */
@@ -3478,9 +3465,6 @@ static int msm_pcie_gpio_init(struct msm_pcie_dev_t *dev)
 			gpio_free(info->num);
 			break;
 		}
-
-		if (info->delay_ms)
-			msleep(info->delay_ms);
 	}
 
 	if (rc)
@@ -5147,11 +5131,12 @@ static int msm_pcie_enable(struct msm_pcie_dev_t *dev)
 	/* Bring EP out of reset*/
 	if (dev->i2c_ctrl.client && dev->i2c_ctrl.client_i2c_reset) {
 		dev->i2c_ctrl.client_i2c_reset(&dev->i2c_ctrl, false);
-		PCIE_DBG(dev,
-			 "PCIe: Bring EPs out of reset and then wait for link training.\n");
-		msleep(200);
-		PCIE_DBG(dev, "PCIe: Finish EPs link training wait.\n");
 	}
+
+	PCIE_DBG(dev,
+		"PCIe: Bring EPs out of reset and then wait for link training.\n");
+	msleep(200);
+	PCIE_DBG(dev, "PCIe: Finish EPs link training wait.\n");
 
 	ret = msm_pcie_link_train(dev);
 	if (ret)
