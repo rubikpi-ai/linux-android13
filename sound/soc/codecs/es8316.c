@@ -58,8 +58,7 @@ struct es8316_priv {
 	bool jd;
 	bool jack_invert;
 	unsigned char mic1_src;
-	int power_3v3_gpio;
-	int power_1v8_gpio;
+	int power_gpio;
 	int irq_gpio;
 };
 
@@ -724,7 +723,7 @@ out:
     mdelay(5);
 
 	mutex_unlock(&es8316->lock);
-	dev_dbg(comp->dev,"Exit %s\n", __func__);
+	dev_dbg(comp->dev, "Exit %s\n", __func__);
 	return IRQ_HANDLED;
 }
 
@@ -734,27 +733,26 @@ static void es8316_enable_jack_detect(struct snd_soc_component *component,
 	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
 	static int initial=0;
 
-	if(!initial){
-	es8316->jd = false;
+	if (!initial) {
+		es8316->jd = false;
 
-	mutex_lock(&es8316->lock);
+		mutex_lock(&es8316->lock);
 
-	es8316->jack = jack;
+		es8316->jack = jack;
 
-	if (es8316->jack->status & SND_JACK_MICROPHONE)
-		es8316_enable_micbias_for_mic_gnd_short_detect(component);
+		if (es8316->jack->status & SND_JACK_MICROPHONE)
+			es8316_enable_micbias_for_mic_gnd_short_detect(component);
 
-	snd_soc_component_update_bits(component, ES8316_GPIO_DEBOUNCE,
+		snd_soc_component_update_bits(component, ES8316_GPIO_DEBOUNCE,
 				      ES8316_GPIO_ENABLE_INTERRUPT,
 				      ES8316_GPIO_ENABLE_INTERRUPT);
 
-	mutex_unlock(&es8316->lock);
-	/* Enable irq and sync initial jack state */
-	enable_irq(es8316->irq);
-	es8316_irq(es8316->irq, es8316);
-	initial=1;
+		mutex_unlock(&es8316->lock);
+		/* Enable irq and sync initial jack state */
+		enable_irq(es8316->irq);
+		es8316_irq(es8316->irq, es8316);
+		initial = 1;
 	}
-
 }
 
 static void es8316_disable_jack_detect(struct snd_soc_component *component)
@@ -901,36 +899,20 @@ static int es8316_i2c_probe(struct i2c_client *i2c_client,
 	es8316->regmap = devm_regmap_init_i2c(i2c_client, &es8316_regmap);
 	if (IS_ERR(es8316->regmap))
 		return PTR_ERR(es8316->regmap);
-	es8316->power_3v3_gpio = of_get_named_gpio(np, "power_3v3-gpio", 0);
-	if (es8316->power_3v3_gpio < 0) {
-		dev_err(dev, "no power_3v3-gpio provided, will not power on device");
+
+	es8316->power_gpio = of_get_named_gpio(np, "power_en-gpio", 0);
+	if (es8316->power_gpio < 0) {
+		dev_err(dev, "no power-gpio provided, will not power on device");
 	} else {
-		dev_info(dev, "power_3v3-gpio provided ok");
-		ret = devm_gpio_request_one(dev, es8316->power_3v3_gpio,
-									GPIOF_OUT_INIT_HIGH, "es8316_power_3v3");
+		dev_info(dev, "power-gpio provided ok");
+		ret = devm_gpio_request_one(dev, es8316->power_gpio,
+			      GPIOF_OUT_INIT_HIGH, "es8316_power");
 		if (ret) {
-			dev_err(dev, "power_3v3-gpio request failed");
-		}else{
-			dev_info(dev, "power_3v3-gpio request successfull");
-			if (gpio_is_valid(es8316->power_3v3_gpio)) {
-				gpio_set_value(es8316->power_3v3_gpio, 1);
-			}
-		}
-	}
-	es8316->power_1v8_gpio = of_get_named_gpio(np, "power_1v8-gpio", 0);
-	if (es8316->power_1v8_gpio < 0) {
-		dev_err(dev, "no power_1v8-gpio provided, will not power on device");
-	} else {
-		dev_info(dev, "power_1v8-gpio provided ok");
-		ret = devm_gpio_request_one(dev, es8316->power_1v8_gpio,
-									GPIOF_OUT_INIT_HIGH, "es8316_power_1v8");
-		if (ret) {
-			dev_err(dev, "power_1v8-gpio request failed");
-		}else{
-			dev_info(dev, "power_1v8-gpio request successfull");
-			if (gpio_is_valid(es8316->power_1v8_gpio)) {
-				gpio_set_value(es8316->power_1v8_gpio, 1);
-				mdelay(1);
+			dev_err(dev, "power-gpio request failed");
+		} else {
+			dev_info(dev, "power-gpio request successfull");
+			if (gpio_is_valid(es8316->power_gpio)) {
+				gpio_set_value(es8316->power_gpio, 1);
 			}
 		}
 	}
