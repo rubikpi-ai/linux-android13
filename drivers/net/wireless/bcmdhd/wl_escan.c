@@ -534,7 +534,6 @@ wl_escan_ext_handler(struct net_device *dev, void *argu,
 		channel =
 			bi->ctl_ch ? bi->ctl_ch :
 			CHSPEC_CHANNEL(wl_chspec_driver_to_host(escan->ioctl_ver, bi->chanspec));
-		ESCAN_DBG(dev->name, "channel is %d\n", channel);
 		/* ----- terence 20130524: skip invalid bss */
 
 		{

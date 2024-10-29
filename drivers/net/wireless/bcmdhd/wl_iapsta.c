@@ -964,8 +964,7 @@ wl_ext_btc_config(struct net_device *dev, bool enable)
 	struct dhd_pub *dhd = dhd_get_pub(dev);
 	bool enab = FALSE;
 
-	if (dhd->conf->chip == BCM4354_CHIP_ID || dhd->conf->chip == BCM4356_CHIP_ID ||
-			dhd->conf->chip == BCM43752_CHIP_ID) {
+	if (dhd->conf->chip == BCM43752_CHIP_ID) {
 		IAPSTA_INFO(dev->name, "btc_war=%d, enable=%d\n", btc_war, enable);
 		if (btc_war >= 0) {
 			if (enable && btc_war > 0) {
@@ -1719,10 +1718,6 @@ wl_ext_if_up(struct wl_apsta_params *apsta_params, struct wl_if_info *cur_if,
 	}
 
 	dhd = dhd_get_pub(cur_if->dev);
-	if (dhd == NULL)
-	{
-		WL_MSG(cur_if->ifname, "dhd is NULL");
-	}
 	chanspec = wf_create_chspec_from_primary(chan_info->chan,
 		WL_CHANSPEC_BW_20, wl_ext_wlcband_to_chanspec_band(chan_info->band));
 
@@ -2484,6 +2479,9 @@ wl_ext_iapsta_enable_master_if(struct net_device *dev, bool post)
 				wl_ext_if_down(apsta_params, cur_if);
 			OSL_SLEEP(100);
 			wl_ext_if_up(apsta_params, cur_if, TRUE, 0);
+#ifdef RESTART_AP_WAR
+			wl_timer_mod(dhd, &cur_if->restart_ap_timer, AP_RESTART_TIMEOUT);
+#endif
 			memset(&cur_if->prev_chan_info, 0, sizeof(struct wl_chan_info));
 			memset(&cur_if->post_chan_info, 0, sizeof(struct wl_chan_info));
 		}
@@ -2645,7 +2643,7 @@ wl_ext_iapsta_update_iftype(struct net_device *net, int wl_iftype)
 
 	IAPSTA_TRACE(net->name, "ifidx=%d, wl_iftype=%d\n", ifidx, wl_iftype);
 
-	if (ifidx < MAX_IF_NUM) {
+	if (ifidx >= 0 && ifidx < MAX_IF_NUM) {
 		cur_if = &apsta_params->if_info[ifidx];
 	}
 
@@ -3238,10 +3236,6 @@ wl_ext_iapsta_intf_add(struct net_device *dev, struct wl_apsta_params *apsta_par
 	struct ether_addr mac_addr;
 
 	dhd = dhd_get_pub(dev);
-	if(dhd == NULL)
-	{
-		pr_err("dhd == NULL");
-	}
 	bzero(&mac_addr, sizeof(mac_addr));
 
 	if (apstamode == ISTAAP_MODE) {
@@ -3881,6 +3875,10 @@ wl_iapsta_suspend_resume(dhd_pub_t *dhd, int suspend)
 	if (suspend)
 		wl_timer_mod(dhd, &apsta_params->monitor_timer, 0);
 #endif /* TPUT_MONITOR */
+#ifdef RXF0OVFL_REINIT_WAR
+	if (suspend)
+		wl_timer_mod(dhd, &apsta_params->rxf0ovfl_timer, 0);
+#endif
 
 	for (i=0; i<MAX_IF_NUM; i++) {
 		cur_if = &apsta_params->if_info[i];
@@ -3900,6 +3898,13 @@ wl_iapsta_suspend_resume(dhd_pub_t *dhd, int suspend)
 	if (!suspend)
 		wl_timer_mod(dhd, &apsta_params->monitor_timer, dhd->conf->tput_monitor_ms);
 #endif /* TPUT_MONITOR */
+#ifdef RXF0OVFL_REINIT_WAR
+	if (!suspend) {
+		if (dhd->conf->war & FW_REINIT_RXF0OVFL) {
+			wl_timer_mod(dhd, &apsta_params->rxf0ovfl_timer, RXF0OVFL_POLLING_TIMEOUT);
+		}
+	}
+#endif
 
 	return 0;
 }
@@ -3922,7 +3927,6 @@ wl_ext_in4way_sync_sta(dhd_pub_t *dhd, struct wl_if_info *cur_if,
 	struct bcm_cfg80211 *cfg = wl_get_cfg(dev);
 #endif /* WL_CFG80211 */
 
-	pr_info("max_wait_time init value %d",max_wait_time);
 	action = action & conf->in4way;
 #ifdef WL_CFG80211
 	if ((conf->in4way & STA_FAKE_SCAN_IN_CONNECT) && (action & STA_NO_SCAN_IN4WAY))
@@ -4174,6 +4178,7 @@ wl_ext_in4way_sync_sta(dhd_pub_t *dhd, struct wl_if_info *cur_if,
 			wl_timer_mod(dhd, &cur_if->reconnect_timer, 0);
 #endif /* WL_EXT_RECONNECT && WL_CFG80211 */
 #ifdef KEY_INSTALL_CHECK
+			wl_ext_iovar_getint(dev, "wpa_auth", &wpa_auth);
 			if (wpa_auth != WPA_AUTH_DISABLED && wpa_auth != WPA_AUTH_PSK) {
 				key_installed = wl_key_installed(cur_if);
 			}
@@ -4259,6 +4264,14 @@ wl_ext_in4way_sync_ap(dhd_pub_t *dhd, struct wl_if_info *cur_if,
 				} else if (cur_if->ifmode == IGO_MODE &&
 						cur_if->conn_state == CONN_STATE_WSC_DONE &&
 						memcmp(&ether_bcast, mac_addr, ETHER_ADDR_LEN)) {
+					int auth, wpa_auth = 0;
+					wl_ext_iovar_getint(dev, "auth", &auth);
+					wl_ext_iovar_getint(dev, "wpa_auth", &wpa_auth);
+					if (auth == WL_AUTH_SAE_KEY || wpa_auth&(WPA3_AUTH_SAE_PSK|0x20)) {
+						IAPSTA_INFO(dev->name, "skip delete STA %pM\n", mac_addr);
+						ret = -1;
+						break;
+					}
 					wait = TRUE;
 				}
 				if (wait) {
@@ -5128,7 +5141,7 @@ wl_ext_restart_ap_handler(struct wl_if_info *cur_if,
 			if (!wl_ext_associated(cur_if->dev)) {
 				WL_MSG(cur_if->ifname, "restart AP\n");
 				wl_ext_if_down(apsta_params, cur_if);
-				wl_ext_if_up(apsta_params, cur_if, FALSE, 1);
+				wl_ext_if_up(apsta_params, cur_if, TRUE, 500);
 				wl_timer_mod(dhd, &cur_if->restart_ap_timer, AP_RESTART_TIMEOUT);
 			} else {
 				WL_MSG(cur_if->ifname, "skip restart AP\n");
@@ -5392,7 +5405,7 @@ wl_ext_rxf0ovfl_reinit_handler(struct wl_if_info *cur_if, const wl_event_msg_t *
 			(wl_ext_iapsta_other_if_enabled(cur_if->dev))) {
 		rxbeaconmbss = apsta_params->rxbeaconmbss;
 		rxf0ovfl = apsta_params->rxf0ovfl;
-		wl_ext_counters_update(cur_if, ISAM_RC_RXF0OVFL_REINIT);
+		ret = wl_ext_counters_update(cur_if, ISAM_RC_RXF0OVFL_REINIT);
 		if (ret)
 			goto done;
 		rxf0ovfl_diff = apsta_params->rxf0ovfl - rxf0ovfl;
@@ -6096,6 +6109,7 @@ wl_ext_enable_iface(struct net_device *dev, char *ifname, int wait_up, bool lock
 
 	wl_ext_wait_other_enabling(apsta_params, cur_if);
 
+	memset(&conn_info, 0, sizeof(struct wl_conn_info));
 	if (wl_ext_master_if(cur_if) && apsta_params->acs) {
 		uint16 chan_2g, chan_5g;
 		wl_ext_get_default_chan(cur_if->dev, &chan_2g, &chan_5g, TRUE);
@@ -6519,7 +6533,7 @@ wl_ext_iapsta_config(struct net_device *dev, char *command, int total_len)
 {
 	struct dhd_pub *dhd = dhd_get_pub(dev);
 	int ret=0, i;
-	char *pch, *pch2, *pick_tmp, *pick_next=NULL, *param=NULL;
+	char *pch, *pch2, *pick_tmp, *pick_next=NULL, *param;
 	struct wl_apsta_params *apsta_params = dhd->iapsta_params;
 	char ifname[IFNAMSIZ+1];
 	struct wl_if_info *cur_if = NULL, *tmp_if = NULL;
@@ -6533,10 +6547,6 @@ wl_ext_iapsta_config(struct net_device *dev, char *command, int total_len)
 
 	pick_tmp = command;
 	param = bcmstrtok(&pick_tmp, " ", 0); // skip iapsta_config
-	if(param == NULL)
-	{
-		pr_err("param == NULL");
-	}
 
 	mutex_lock(&apsta_params->usr_sync);
 
@@ -6804,7 +6814,8 @@ wl_ext_iapsta_get_rsdb(struct net_device *net, struct dhd_pub *dhd)
 	wl_config_t *rsdb_p;
 	int ret = 0, rsdb = 0;
 
-	if (dhd->conf->chip == BCM4359_CHIP_ID || dhd->conf->chip == BCM4375_CHIP_ID) {
+	if (dhd->conf->chip == BCM4359_CHIP_ID || dhd->conf->chip == BCM4375_CHIP_ID ||
+			dhd->conf->chip == BCM4382_CHIP_ID) {
 		ret = wldev_iovar_getbuf(net, "rsdb_mode", NULL, 0,
 			iovar_buf, WLC_IOCTL_SMLEN, NULL);
 		if (!ret) {
@@ -6939,10 +6950,6 @@ wl_ext_iapsta_update_net_device(struct net_device *net, int ifidx)
 	}
 	if (cur_if && wl_get_isam_status(cur_if, IF_ADDING)) {
 		primary_if = &apsta_params->if_info[IF_PIF];
-		if(primary_if == NULL)
-		{
-			pr_err("primary_if == NULL");
-		}
 		if (strlen(cur_if->ifname)) {
 			memset(net->name, 0, sizeof(IFNAMSIZ));
 			strcpy(net->name, cur_if->ifname);
