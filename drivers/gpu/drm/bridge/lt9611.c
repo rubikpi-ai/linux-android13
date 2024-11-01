@@ -132,6 +132,8 @@ static struct lt9611_video_cfg video_tab[] = {
 
 video_format_id video_format = VIDEO_1920x1080_60HZ;
 
+static void lt9611_HDP_Interrupt_Handle(struct lt9611 *lt9611);
+
 static int l9611_write(struct regmap *map, unsigned int reg, unsigned int val)
 {
 	int ret;
@@ -617,6 +619,7 @@ static void lt9611_hdmi_tx_phy(struct lt9611 *lt9611)
 
 static irqreturn_t lt9611_irq_thread_handler(int irq, void *dev_id)
 {
+#ifdef DSI_BERIDGE_ENABLE
 	struct lt9611 *lt9611 = dev_id;
 	unsigned int irq_flag0 = 0;
 	unsigned int irq_flag3 = 0;
@@ -632,20 +635,20 @@ static irqreturn_t lt9611_irq_thread_handler(int irq, void *dev_id)
 		dev_err(lt9611->dev, "hdmi cable disconnected\n");
 
 		l9611_write(lt9611->regmap, 0xff, 0x82); /* irq 3 clear flag */
-		l9611_write(lt9611->regmap, 0x07, 0xbf);
+		l9611_write(lt9611->regmap, 0x07, 0xff);
 		l9611_write(lt9611->regmap, 0x07, 0x3f);
 
-		//queue_work(lt9611->wq, &lt9611->work);
+		queue_work(lt9611->wq, &lt9611->work);
 	}
 	 /* hpd changed high */
 	if (irq_flag3 & 0x40) {
 		dev_err(lt9611->dev, "hdmi cable connected\n");
 
 		l9611_write(lt9611->regmap, 0xff, 0x82); /* irq 3 clear flag */
-		l9611_write(lt9611->regmap, 0x07, 0x7f);
+		l9611_write(lt9611->regmap, 0x07, 0xff);
 		l9611_write(lt9611->regmap, 0x07, 0x3f);
 
-		//queue_work(lt9611->wq, &lt9611->work);
+		queue_work(lt9611->wq, &lt9611->work);
 	}
 
 //	if (irq_flag3 & 0xc0)
@@ -660,6 +663,12 @@ static irqreturn_t lt9611_irq_thread_handler(int irq, void *dev_id)
 		l9611_write(lt9611->regmap, 0x04, 0xff);
 		l9611_write(lt9611->regmap, 0x04, 0xfe);
 	}
+
+#else
+	struct lt9611 *lt9611 = dev_id;
+
+	lt9611_HDP_Interrupt_Handle(lt9611);
+#endif
 
 	return IRQ_HANDLED;
 }
@@ -699,6 +708,14 @@ static int lt9611_power_on(struct lt9611 *lt9611)
 		{ 0xcb, 0x69 }, /*timer 1 */
 		{ 0xcc, 0x78 },
 
+		//init and enable hpd interrupt
+                {0xff, 0x82},
+                {0x58, 0x0a},	//Det HPD 0x0a --> 0x08
+                {0x59, 0x00},	//HPD debounce width
+		{0x07, 0xff},	//clear3
+		{0x07, 0x3f},	//clear3
+		{0x03, 0x3f},	//mask3  //Tx_det
+
 		/* power consumption for work */
 		{ 0xff, 0x80 },
 		{ 0x04, 0xf0 },
@@ -721,14 +738,14 @@ static int lt9611_power_on(struct lt9611 *lt9611)
 	return ret;
 }
 
-#if 0
+#if 1
 static int lt9611_power_off(struct lt9611 *lt9611)
 {
-#if 0
+#if 1
 	int ret;
 	const struct reg_sequence off[] = {
 		{ 0xff, 0x81 },
-		{ 0x30, 0x6a },
+		{ 0x30, 0x00 },
 	};
 
 	dev_err(lt9611->dev, "power off\n");
@@ -972,10 +989,11 @@ static enum drm_mode_status lt9611_connector_mode_valid(
 /* bridge funcs */
 static void lt9611_bridge_enable(struct drm_bridge *bridge)
 {
-#if 0
+#if 1
 	struct lt9611 *lt9611 = bridge_to_lt9611(bridge);
 	const struct reg_sequence on[] = {
 		{ 0xff, 0x81 },
+		{ 0x23, 0x40 },
 		{ 0x30, 0xea },
 	};
 
@@ -1007,12 +1025,13 @@ static void lt9611_bridge_enable(struct drm_bridge *bridge)
 
 static void lt9611_bridge_disable(struct drm_bridge *bridge)
 {
-#if 0
+#if 1  
 	struct lt9611 *lt9611 = bridge_to_lt9611(bridge);
 	int ret;
 	const struct reg_sequence hdmi_off[] = {
 		{ 0xff, 0x81 },
-		{ 0x30, 0x6a },
+		{ 0x30, 0x00 },
+		{ 0x23, 0x80 },
 	};
 
 	dev_err(lt9611->dev, "bridge disable\n");
@@ -1326,68 +1345,82 @@ static void lt9611_LowPower_mode(struct lt9611 *lt9611, bool on)
 	}
 }
 
-static void lt9611_on(struct lt9611 *lt9611, bool on)
+static void lt9611_HDP_Interrupt_Handle(struct lt9611 *lt9611)
 {
 	unsigned int reg;
 
+	l9611_write(lt9611->regmap, 0xff, 0x82);
+	l9611_write(lt9611->regmap, 0x07, 0xff); //clear3
+	l9611_write(lt9611->regmap, 0x07, 0x3f); //clear3
+
+	/* Disable HDMI output */
+	l9611_write(lt9611->regmap, 0xff, 0x81);
+	l9611_write(lt9611->regmap, 0x30, 0x00);
+	l9611_write(lt9611->regmap, 0x23, 0x80);
+
+	l9611_write(lt9611->regmap, 0xff, 0x82);
+	lt9611_read(lt9611->regmap, 0x5e, &reg);
+
+	if((reg & 0x04) == 0x04) {
+		pr_err("[litt]%s: %d\n", __func__, __LINE__);
+		msleep(10);
+		l9611_write(lt9611->regmap, 0xff, 0x82);
+		lt9611_read(lt9611->regmap, 0x5e, &reg);
+		if((reg & 0x04) == 0x04) {
+			lt9611_LowPower_mode(lt9611, 0);
+			msleep(500);
+
+			lt9611_video_check(lt9611);
+			lt9611_pll_setup(lt9611, NULL);
+			lt9611_pcr_setup(lt9611, NULL);
+			lt9611_mipi_video_setup(lt9611, NULL);
+
+			l9611_write(lt9611->regmap, 0xff, 0x83);
+			l9611_write(lt9611->regmap, 0x26, pcr_m_ex);
+
+			l9611_write(lt9611->regmap, 0xff, 0x80);
+			l9611_write(lt9611->regmap, 0x11, 0x5a);
+			msleep(10);
+			l9611_write(lt9611->regmap, 0x11, 0xfa); //Pcr reset
+
+			lt9611_hdmi_tx_digital(lt9611);
+
+			/* Enable HDMI output */
+			l9611_write(lt9611->regmap, 0xff, 0x81);
+			l9611_write(lt9611->regmap, 0x23, 0x40);
+
+			l9611_write(lt9611->regmap, 0xff, 0x82);
+			l9611_write(lt9611->regmap, 0xde, 0x20);
+			l9611_write(lt9611->regmap, 0xde, 0xe0);
+
+			l9611_write(lt9611->regmap, 0xff, 0x80);
+			l9611_write(lt9611->regmap, 0x18, 0xdc);
+			l9611_write(lt9611->regmap, 0x18, 0xfc);
+			l9611_write(lt9611->regmap, 0x16, 0xf1);
+			l9611_write(lt9611->regmap, 0x16, 0xf3);
+			l9611_write(lt9611->regmap, 0x11, 0x5a); //Pcr reset
+			l9611_write(lt9611->regmap, 0x11, 0xfa);
+
+			l9611_write(lt9611->regmap, 0xff, 0x81);
+			l9611_write(lt9611->regmap, 0x30, 0xea);
+		}
+	} else {
+		pr_err("[litt]%s: %d\n", __func__, __LINE__);
+		lt9611_LowPower_mode(lt9611, 1);
+	}
+}
+
+static void lt9611_on(struct lt9611 *lt9611, bool on)
+{
 	if (on) {
 		lt9611_power_on(lt9611);
 
 		lt9611_mipi_input_analog(lt9611);
 		lt9611_mipi_input_digital(lt9611, NULL);
 		lt9611_hdmi_tx_phy(lt9611);
+		
 		msleep(200);
-
-		/* Disable HDMI output */
-		l9611_write(lt9611->regmap, 0xff, 0x81);
-		l9611_write(lt9611->regmap, 0x30, 0x00);
-		l9611_write(lt9611->regmap, 0x23, 0x80);
-
-		l9611_write(lt9611->regmap, 0xff, 0x82);
-		lt9611_read(lt9611->regmap, 0x5e, &reg);
-		if((reg & 0x04) == 0x04) {
-			msleep(10);
-			l9611_write(lt9611->regmap, 0xff, 0x82);
-			lt9611_read(lt9611->regmap, 0x5e, &reg);
-
-			if((reg & 0x04) == 0x04) {
-				lt9611_LowPower_mode(lt9611, 0);
-				msleep(100);
-				lt9611_video_check(lt9611);
-				lt9611_pll_setup(lt9611, NULL);
-				lt9611_pcr_setup(lt9611, NULL);
-				lt9611_mipi_video_setup(lt9611, NULL);
-
-				l9611_write(lt9611->regmap, 0xff, 0x83);
-				l9611_write(lt9611->regmap, 0x26, pcr_m_ex);
-
-				l9611_write(lt9611->regmap, 0xff, 0x80);
-				l9611_write(lt9611->regmap, 0x11, 0x5a);
-				msleep(10);
-				l9611_write(lt9611->regmap, 0x11, 0xfa); //Pcr reset
-
-				lt9611_hdmi_tx_digital(lt9611);
-
-				/* Enable HDMI output */
-				l9611_write(lt9611->regmap, 0xff, 0x81);
-				l9611_write(lt9611->regmap, 0x23, 0x40);
-
-				l9611_write(lt9611->regmap, 0xff, 0x82);
-				l9611_write(lt9611->regmap, 0xde, 0x20);
-				l9611_write(lt9611->regmap, 0xde, 0xe0);
-
-				l9611_write(lt9611->regmap, 0xff, 0x80);
-				l9611_write(lt9611->regmap, 0x18, 0xdc);
-				l9611_write(lt9611->regmap, 0x18, 0xfc);
-				l9611_write(lt9611->regmap, 0x16, 0xf1);
-				l9611_write(lt9611->regmap, 0x16, 0xf3);
-				l9611_write(lt9611->regmap, 0x11, 0x5a); //Pcr reset
-				l9611_write(lt9611->regmap, 0x11, 0xfa);
-
-				l9611_write(lt9611->regmap, 0xff, 0x81);
-				l9611_write(lt9611->regmap, 0x30, 0xea);
-			}
-		}
+		lt9611_HDP_Interrupt_Handle(lt9611);
 	} else {
 		/* Disable HDMI output */
 		l9611_write(lt9611->regmap, 0xff, 0x81);
