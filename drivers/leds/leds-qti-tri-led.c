@@ -59,6 +59,7 @@ struct qpnp_led_dev {
 	struct mutex		lock;
 	const char		*label;
 	const char		*default_trigger;
+	int		        default_brightness;
 	u8			id;
 	bool			blinking;
 	bool			breathing;
@@ -409,7 +410,7 @@ static int qpnp_tri_led_register(struct qpnp_tri_led_chip *chip)
 		led->cdev.brightness_get = qpnp_tri_led_get_brightness;
 		led->cdev.blink_set = qpnp_tri_led_set_blink;
 		led->cdev.default_trigger = led->default_trigger;
-		led->cdev.brightness = LED_OFF;
+		led->cdev.blink_brightness = led->cdev.brightness = led->default_brightness;
 
 		rc = devm_led_classdev_register(chip->dev, &led->cdev);
 		if (rc < 0) {
@@ -475,7 +476,7 @@ static int qpnp_tri_led_parse_dt(struct qpnp_tri_led_chip *chip)
 	struct qpnp_led_dev *led;
 	struct pwm_args pargs;
 	const __be32 *addr;
-	int rc = 0, id, i = 0;
+	int rc = 0, id, i = 0, brightness;
 
 	addr = of_get_address(chip->dev->of_node, 0, NULL, NULL);
 	if (!addr) {
@@ -554,6 +555,16 @@ static int qpnp_tri_led_parse_dt(struct qpnp_tri_led_chip *chip)
 
 		led->default_trigger = of_get_property(child_node,
 				"linux,default-trigger", NULL);
+
+		if (of_property_read_u32(child_node, "linux,default-brightness", &brightness)) {
+			dev_dbg(chip->dev, "Failed to obtain "
+				"linux,default-brightness default value\n");
+			led->default_brightness = LED_OFF;
+		} else {
+			dev_info(chip->dev, "The default brightness "
+				"is %d\n", brightness);
+			led->default_brightness = brightness;
+		}
 	}
 
 	return rc;
