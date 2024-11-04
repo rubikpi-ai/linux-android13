@@ -131,6 +131,7 @@ static struct lt9611_video_cfg video_tab[] = {
 };
 
 video_format_id video_format = VIDEO_1920x1080_60HZ;
+static u8 detect;
 
 static void lt9611_HDP_Interrupt_Handle(struct lt9611 *lt9611);
 
@@ -1363,6 +1364,7 @@ static void lt9611_HDP_Interrupt_Handle(struct lt9611 *lt9611)
 
 	if((reg & 0x04) == 0x04) {
 		pr_err("[litt]%s: %d\n", __func__, __LINE__);
+		detect = 1;
 		msleep(10);
 		l9611_write(lt9611->regmap, 0xff, 0x82);
 		lt9611_read(lt9611->regmap, 0x5e, &reg);
@@ -1406,6 +1408,7 @@ static void lt9611_HDP_Interrupt_Handle(struct lt9611 *lt9611)
 		}
 	} else {
 		pr_err("[litt]%s: %d\n", __func__, __LINE__);
+		detect = 0;
 		lt9611_LowPower_mode(lt9611, 1);
 	}
 }
@@ -1428,6 +1431,23 @@ static void lt9611_on(struct lt9611 *lt9611, bool on)
 		l9611_write(lt9611->regmap, 0x23, 0x80);
 	}
 }
+
+static ssize_t detect_info_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	return snprintf(buf, 4, "%d\n", detect);
+}
+
+static DEVICE_ATTR_RO(detect_info);
+
+static struct attribute *lt9611_sysfs_attrs[] = {
+	&dev_attr_detect_info.attr,
+	NULL,
+};
+
+static struct attribute_group lt9611_sysfs_attr_grp = {
+	.attrs = lt9611_sysfs_attrs,
+};
 
 static int lt9611_probe(struct i2c_client *client,
 	 const struct i2c_device_id *id)
@@ -1508,6 +1528,10 @@ static int lt9611_probe(struct i2c_client *client,
 
 	//lt9611_enable_hpd_interrupts(lt9611);
 
+	ret = sysfs_create_group(&dev->kobj, &lt9611_sysfs_attr_grp);
+	if (ret)
+		pr_err("%s: sysfs group creation failed %d\n", __func__, ret);
+
 	msleep(2000);
 	lt9611_on(lt9611, true);
 
@@ -1525,6 +1549,9 @@ err_disable_regulators:
 static int lt9611_remove(struct i2c_client *client)
 {
 	struct lt9611 *lt9611 = i2c_get_clientdata(client);
+	struct device *dev = &client->dev;
+
+	sysfs_remove_group(&dev->kobj, &lt9611_sysfs_attr_grp);
 
 	disable_irq(client->irq);
 
