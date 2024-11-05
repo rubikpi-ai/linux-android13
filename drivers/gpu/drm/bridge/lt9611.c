@@ -31,12 +31,25 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_mipi_dsi.h>
+#include <drm/drm_client.h>
 #include <drm/drm_bridge.h>
 #include <drm/drm_print.h>
+#include <media/cec.h> /* Add CEC Support */
+#include <media/cec-notifier.h>
+#include <linux/string.h>
+#include <linux/msm_ext_display.h>
 
 #define EDID_SEG_SIZE 256
-
+#define READ_BUF_MAX_SIZE 128
+#define WRITE_BUF_MAX_SIZE 128
 #define LT9611_4LANES	0
+
+#define	MPEG_PKT_EN 0x01
+#define	AIF_PKT_EN  0x02
+#define SPD_PKT_EN	0x04
+#define AVI_PKT_EN	0x08
+#define UD1_PKT_EN	0x10
+#define UD0_PKT_EN	0x20
 
 struct lt9611 {
 	struct device *dev;
@@ -59,7 +72,7 @@ struct lt9611 {
 	bool power_on;
 
 	struct workqueue_struct *wq;
-	struct work_struct work;
+	struct work_struct hpd_work;
 
 	struct regulator_bulk_data supplies[2];
 
@@ -67,8 +80,34 @@ struct lt9611 {
 
 	enum drm_connector_status status;
 
-	u8 edid_buf[EDID_SEG_SIZE];
+	u8 i2c_wbuf[WRITE_BUF_MAX_SIZE];
+	u8 i2c_rbuf[READ_BUF_MAX_SIZE];
 	u32 vic;
+	struct mutex lock;
+	bool hpd_status;
+	bool fix_mode;
+	struct drm_display_mode curr_mode;
+	struct drm_display_mode debug_mode;
+	u32 num_of_modes;
+	struct list_head mode_list;
+	/* EDID Funcs */
+	u8 edid_buf[EDID_SEG_SIZE];
+	struct edid *edid;
+	struct workqueue_struct *edid_wq;
+	struct work_struct edid_work;
+	bool edid_with_ext_blk;
+	bool hdmi_mode;
+	/* LT9611 CEC support */
+	struct cec_adapter *cec_adapter;
+	u8 cec_log_addr;
+	bool cec_en;
+	bool cec_support;
+	bool cec_hw_support;
+	bool cec_status;
+	struct cec_notifier *cec_notifier;
+	struct workqueue_struct *cec_wq;
+	struct work_struct cec_work;
+	struct delayed_work cec_transmit_timeout_work;
 };
 
 static const struct regmap_config lt9611_regmap_config = {
@@ -120,6 +159,19 @@ typedef enum {
 	VIDEO_3840x2160_30HZ = 6,
 } video_format_id;
 
+enum lt9611_int_type {
+	HPD_INTERRUPT_ENABLE,
+	VID_CHG_INTERRUPT_ENABLE,
+	CEC_INTERRUPT_ENABLE,
+};
+
+enum lt9611_aspect_ratio_type {
+	RATIO_UNKOWN = 0,
+	RATIO_4_3,
+	RATIO_16_9,
+	RATIO_16_10,
+};
+
 static struct lt9611_video_cfg video_tab[] = {
 	{ 8,   96,  40,	640,  33, 2,  10, 480,	0, 0, 0,  25000	},//video_640x480_60Hz
 	{ 16,  62,  60,	720,  9,  6,  30, 480,	0, 0, 0,  27000	},//video_720x480_60Hz
@@ -131,9 +183,19 @@ static struct lt9611_video_cfg video_tab[] = {
 };
 
 video_format_id video_format = VIDEO_1920x1080_60HZ;
-static u8 detect;
-
-static void lt9611_HDP_Interrupt_Handle(struct lt9611 *lt9611);
+static bool hdmi_enable_output;
+static unsigned int g_pcr_m;
+static int lt9611_read_cec_msg(struct lt9611 *pdata, struct cec_msg *msg);
+static int lt9611_cec_adap_init(struct lt9611 *pdata);
+static void lt9611_cec_interrupt_handle(struct lt9611 *pdata);
+// static void lt9611_HDP_Interrupt_Handle(struct lt9611 *lt9611);
+static int lt9611_get_hpd_status(struct lt9611 *pdata);
+static void lt9611_LowPower_mode(struct lt9611 *lt9611, bool on);
+static void lt9611_on(struct lt9611 *lt9611, bool on);
+static void lt9611_ctl_hdmi_output(struct lt9611 *pdata,bool enable);
+static void lt9611_i2s_init(struct lt9611 *lt9611);
+static int lt9611_enable_interrupts(struct lt9611 *pdata, enum lt9611_int_type type, bool on);
+static void lt9611_read_ext_edid(struct lt9611 *pdata);
 
 static int l9611_write(struct regmap *map, unsigned int reg, unsigned int val)
 {
@@ -188,7 +250,7 @@ static void lt9611_hpd_work(struct work_struct *work)
 	char *event_string = "HOTPLUG=1";
 	enum drm_connector_status last_status;
 	struct drm_device *dev = NULL;
-	struct lt9611 *pdata = container_of(work, struct lt9611, work);
+	struct lt9611 *pdata = container_of(work, struct lt9611, hpd_work);
 
 	if (!pdata || !pdata->connector.funcs ||
 		!pdata->connector.funcs->detect)
@@ -213,6 +275,9 @@ static void lt9611_hpd_work(struct work_struct *work)
 	envp[3] = NULL;
 	envp[4] = NULL;
 	kobject_uevent_env(&dev->primary->kdev->kobj, KOBJ_CHANGE, envp);
+	if (dev->mode_config.funcs->output_poll_changed)
+		dev->mode_config.funcs->output_poll_changed(dev);
+	drm_client_dev_hotplug(dev);
 }
 
 static struct lt9611 *bridge_to_lt9611(struct drm_bridge *bridge)
@@ -245,55 +310,46 @@ static int lt9611_mipi_input_analog(struct lt9611 *lt9611)
 		{ 0x20, 0x03 }, /*PortB clk lane with-LP mode*/
 	};
 
+	mutex_lock(&lt9611->lock);
 	lt9611_multi_reg_write(lt9611->regmap, reg_cfg, ARRAY_SIZE(reg_cfg));
+	mutex_unlock(&lt9611->lock);
 
 	return 0;
 }
 
-static int lt9611_mipi_input_digital(struct lt9611 *lt9611,
-				     const struct drm_display_mode *mode)
-{
-	struct reg_sequence reg_cfg[] = {
-		{ 0xff, 0x82 },
-		{ 0x50, 0x14 }, // portB input
-
-		{ 0xff, 0x83 },
-		{ 0x03, 0x40 },
-
-		{ 0xff, 0x82 },
-		{ 0x4f, 0x80 },
-
-		{ 0xff, 0x83 },
-		{ 0x00, 0x00 }, //LT9611_4LANES
-		{ 0x02, 0x0a }, //settle
-		{ 0x06, 0x0a }, //settle
-		{ 0x0a, 0x00 },// 1 port
-	};
-
-	lt9611_multi_reg_write(lt9611->regmap, reg_cfg, ARRAY_SIZE(reg_cfg));
-
-	return 0;
-}
-
-static void lt9611_mipi_video_setup(struct lt9611 *lt9611,
-				    const struct drm_display_mode *mode)
+static void lt9611_mipi_video_setup(struct lt9611 *lt9611)
 {
 	u32 h_total, h_act, hpw, hfp, hss;
 	u32 v_total, v_act, vpw, vfp, vss;
 	struct lt9611_video_cfg *cfg = &video_tab[video_format];
+	struct drm_display_mode *mode = &lt9611->curr_mode;
+	if (!mode) {
+		h_total = cfg->h_active + cfg->h_front_porch + cfg->h_pulse_width + cfg->h_back_porch;
+		v_total = cfg->v_active + cfg->v_front_porch + cfg->v_pulse_width + cfg->v_back_porch;
 
-	h_total = cfg->h_active + cfg->h_front_porch + cfg->h_pulse_width + cfg->h_back_porch;
-	v_total = cfg->v_active + cfg->v_front_porch + cfg->v_pulse_width + cfg->v_back_porch;
+		h_act = cfg->h_active;
+		hpw = cfg->h_pulse_width;
+		hfp = cfg->h_front_porch;
+		hss = cfg->h_pulse_width + cfg->h_back_porch;
 
-	h_act = cfg->h_active;
-	hpw = cfg->h_pulse_width;
-	hfp = cfg->h_front_porch;
-	hss = cfg->h_pulse_width + cfg->h_back_porch;
+		v_act = cfg->v_active;
+		vpw = cfg->v_pulse_width;
+		vfp = cfg->v_front_porch;
+		vss = cfg->v_pulse_width + cfg->v_back_porch;
+	} else { // parse curr_mode timing
+		h_total = mode->htotal;
+		v_total = mode->vtotal;
 
-	v_act = cfg->v_active;
-	vpw = cfg->v_pulse_width;
-	vfp = cfg->v_front_porch;
-	vss = cfg->v_pulse_width + cfg->v_back_porch;
+		h_act = mode->hdisplay;
+		hpw = mode->hsync_end - mode->hsync_start;
+		hfp = mode->hsync_start - mode->hdisplay;
+		hss = mode->htotal - mode->hsync_start;
+
+		v_act = mode->vdisplay;
+		vpw = mode->vsync_end - mode->vsync_start;
+		vfp = mode->vsync_start - mode->vdisplay;
+		vss = mode->vtotal - mode->vsync_start;
+	}
 
 	l9611_write(lt9611->regmap, 0xff, 0x83);
 	l9611_write(lt9611->regmap, 0x0d, (u8)(v_total / 256));
@@ -321,7 +377,7 @@ static void lt9611_mipi_video_setup(struct lt9611 *lt9611,
 	pr_err("%s: %d: h_total=%d: v_total= %d: h_act= %d hpw = %d: hfp = %d : hss= %d: v_act=%d: vpw=%d: vfp=%d: vss=%d\n", 
 		__func__, __LINE__, h_total, v_total, h_act, hpw, hfp, hss, v_act, vpw, vfp, vss);
 }
-
+#if 0
 static int lt9611_pcr_setup(struct lt9611 *lt9611,
 			    const struct drm_display_mode *mode)
 {
@@ -470,7 +526,7 @@ static int lt9611_pll_setup(struct lt9611 *lt9611,
 
 	return 0;
 }
-
+#endif
 static int lt9611_video_check(struct lt9611 *lt9611)
 {
 	u32 v_total, v_act, h_act_a, h_act_b, h_total_sysclk;
@@ -542,7 +598,7 @@ end:
 	dev_err(lt9611->dev, "read video check error\n");
 	return ret;
 }
-
+#if 0
 static void lt9611_hdmi_tx_digital(struct lt9611 *lt9611)
 {
 	struct lt9611_video_cfg *cfg = &video_tab[video_format];
@@ -590,7 +646,7 @@ static void lt9611_hdmi_tx_digital(struct lt9611 *lt9611)
 		l9611_write(lt9611->regmap, 0x3d, 0x0a); // infoFrame_en,AIF_PKT_EN|AVI_PKT_EN
 	}
 }
-
+#endif
 static void lt9611_hdmi_tx_phy(struct lt9611 *lt9611)
 {
 	struct reg_sequence reg_cfg[] = {
@@ -620,57 +676,59 @@ static void lt9611_hdmi_tx_phy(struct lt9611 *lt9611)
 
 static irqreturn_t lt9611_irq_thread_handler(int irq, void *dev_id)
 {
-#ifdef DSI_BERIDGE_ENABLE
-	struct lt9611 *lt9611 = dev_id;
+	struct lt9611 *pdata = dev_id;
 	unsigned int irq_flag0 = 0;
+	unsigned int irq_flag1 = 0;
+	unsigned int irq_flag2 = 0;
 	unsigned int irq_flag3 = 0;
-
-	l9611_write(lt9611->regmap, 0xff, 0x82);
-	lt9611_read(lt9611->regmap, 0x0f, &irq_flag3);
-	lt9611_read(lt9611->regmap, 0x0c, &irq_flag0);
-
-	printk(KERN_ERR "%s() irq_flag0: %#x irq_flag3: %#x\n", __func__, irq_flag0, irq_flag3);
-
-	 /* hpd changed low */
-	if (irq_flag3 & 0x80) {
-		dev_err(lt9611->dev, "hdmi cable disconnected\n");
-
-		l9611_write(lt9611->regmap, 0xff, 0x82); /* irq 3 clear flag */
-		l9611_write(lt9611->regmap, 0x07, 0xff);
-		l9611_write(lt9611->regmap, 0x07, 0x3f);
-
-		queue_work(lt9611->wq, &lt9611->work);
+	unsigned int cec_msg_status = 0;
+	int hpd_old_status = pdata->hpd_status;
+	int hpd_triggerred, vid_changed, cec_triggerred;
+// Read IRQ status
+	mutex_lock(&pdata->lock);
+	l9611_write(pdata->regmap, 0xff, 0x82);
+	lt9611_read(pdata->regmap, 0x0c, &irq_flag0);
+	lt9611_read(pdata->regmap, 0x0d, &irq_flag1);
+	lt9611_read(pdata->regmap, 0x0e, &irq_flag2);
+	lt9611_read(pdata->regmap, 0x0f, &irq_flag3);
+	l9611_write(pdata->regmap, 0xff, 0x86);
+	lt9611_read(pdata->regmap, 0xd2, &cec_msg_status);
+	l9611_write(pdata->regmap, 0xfc, 0x7f);
+	l9611_write(pdata->regmap, 0xfc, 0x00);//cec irq clr
+	l9611_write(pdata->regmap, 0xff, 0x82);
+	l9611_write(pdata->regmap, 0x05, 0xff);//clear3
+	l9611_write(pdata->regmap, 0x05, 0x7f);//clear3
+	l9611_write(pdata->regmap, 0x07, 0xff); //clear3
+	l9611_write(pdata->regmap, 0x07, 0x3f); //clear3
+	mutex_unlock(&pdata->lock);
+	vid_changed = irq_flag0 & BIT(0);
+	cec_triggerred = irq_flag1 & BIT(7);
+	hpd_triggerred = irq_flag3 & (BIT(7)|BIT(6));
+	pdata->cec_status = cec_msg_status;
+	dev_err(pdata->dev, "flag0:0x%2x,flag1:0x%2x,flag2:0x%2x,flag3:0x%2x\n",
+		irq_flag0, irq_flag1, irq_flag2, irq_flag3);
+	if (hpd_triggerred) {
+		if (lt9611_get_hpd_status(pdata) != hpd_old_status) {
+			dev_dbg(pdata->dev,"Hpd changed\n");
+			queue_work(pdata->wq, &pdata->hpd_work);
+			if (!pdata->hpd_status && pdata->cec_hw_support) {
+				/* Unconfigure existing cec physical address */
+				cec_notifier_phys_addr_invalidate(pdata->cec_notifier);
+				cec_queue_pin_hpd_event(pdata->cec_adapter, false, 0);
+			} else if (pdata->hpd_status && pdata->cec_hw_support) {
+				cec_queue_pin_hpd_event(pdata->cec_adapter, true, 0);
+			}
+			lt9611_LowPower_mode(pdata, 0);
+			msleep(500);
+			queue_work(pdata->edid_wq, &pdata->edid_work);
+		}
 	}
-	 /* hpd changed high */
-	if (irq_flag3 & 0x40) {
-		dev_err(lt9611->dev, "hdmi cable connected\n");
-
-		l9611_write(lt9611->regmap, 0xff, 0x82); /* irq 3 clear flag */
-		l9611_write(lt9611->regmap, 0x07, 0xff);
-		l9611_write(lt9611->regmap, 0x07, 0x3f);
-
-		queue_work(lt9611->wq, &lt9611->work);
+	if (cec_triggerred && pdata->cec_hw_support) {
+		lt9611_cec_interrupt_handle(pdata);
+		if (pdata->cec_status) {
+			queue_work(pdata->cec_wq, &pdata->cec_work);
+		}
 	}
-
-//	if (irq_flag3 & 0xc0)
-//		drm_kms_helper_hotplug_event(lt9611->bridge.dev);
-
-	/* video input changed */
-	if (irq_flag0 & 0x01) {
-		dev_err(lt9611->dev, "video input changed\n");
-		l9611_write(lt9611->regmap, 0xff, 0x82); /* irq 0 clear flag */
-		l9611_write(lt9611->regmap, 0x9e, 0xff);
-		l9611_write(lt9611->regmap, 0x9e, 0xf7);
-		l9611_write(lt9611->regmap, 0x04, 0xff);
-		l9611_write(lt9611->regmap, 0x04, 0xfe);
-	}
-
-#else
-	struct lt9611 *lt9611 = dev_id;
-
-	lt9611_HDP_Interrupt_Handle(lt9611);
-#endif
-
 	return IRQ_HANDLED;
 }
 
@@ -691,6 +749,32 @@ static void lt9611_enable_hpd_interrupts(struct lt9611 *lt9611)
 }
 #endif
 
+static void lt9611_init_mipi_lane(struct lt9611 *pdata)
+{
+	unsigned int settle_cnt = 0;
+	mutex_lock(&pdata->lock);
+	l9611_write(pdata->regmap, 0xff, 0x82);
+	l9611_write(pdata->regmap, 0x4f, 0x80); //[7] = Select ad_txpll_d_clk.
+
+	l9611_write(pdata->regmap, 0xff, 0x82);
+	l9611_write(pdata->regmap, 0x50, 0x14);
+	l9611_write(pdata->regmap, 0xff, 0x83);
+	l9611_write(pdata->regmap, 0x03, 0x40);
+	lt9611_read(pdata->regmap, 0xA0, &settle_cnt);
+	if (settle_cnt > 0x40) {
+		settle_cnt = 0x06;
+	} else {
+		settle_cnt /= 2;
+	}
+	l9611_write(pdata->regmap, 0xff, 0x83);
+	l9611_write(pdata->regmap, 0x00, 0x0); //PortA
+	l9611_write(pdata->regmap, 0x04, 0x0); //PortB
+	l9611_write(pdata->regmap, 0x02, settle_cnt); //PortA
+	l9611_write(pdata->regmap, 0x06, settle_cnt); //PortB
+	l9611_write(pdata->regmap, 0x0A, 0x00); //Single Port
+	mutex_unlock(&pdata->lock);
+}
+
 static int lt9611_power_on(struct lt9611 *lt9611)
 {
 	int ret;
@@ -708,14 +792,6 @@ static int lt9611_power_on(struct lt9611 *lt9611)
 		{ 0x1c, 0x78 },
 		{ 0xcb, 0x69 }, /*timer 1 */
 		{ 0xcc, 0x78 },
-
-		//init and enable hpd interrupt
-                {0xff, 0x82},
-                {0x58, 0x0a},	//Det HPD 0x0a --> 0x08
-                {0x59, 0x00},	//HPD debounce width
-		{0x07, 0xff},	//clear3
-		{0x07, 0x3f},	//clear3
-		{0x03, 0x3f},	//mask3  //Tx_det
 
 		/* power consumption for work */
 		{ 0xff, 0x80 },
@@ -736,13 +812,27 @@ static int lt9611_power_on(struct lt9611 *lt9611)
 	if (!ret)
 		lt9611->power_on = true;
 
+	lt9611_mipi_input_analog(lt9611);
+	lt9611_init_mipi_lane(lt9611);
+	lt9611_i2s_init(lt9611);
+	// HDCP init
+	// CSC init (For csi phy only)
+	lt9611_hdmi_tx_phy(lt9611); // HDMI tx phy init
+	/* interrupts init */
+	lt9611_enable_interrupts(lt9611, HPD_INTERRUPT_ENABLE, true);
+	lt9611_enable_interrupts(lt9611, VID_CHG_INTERRUPT_ENABLE, false);
+	lt9611_enable_interrupts(lt9611, CEC_INTERRUPT_ENABLE, true);
+#ifdef LT9611_DEBUG
+	LT9611_Frequency_Meter_Byte_Clk();
+	LT9611_Dphy_debug();
+	LT9611_Htotal_Sysclk();
+#endif
 	return ret;
 }
 
 #if 1
 static int lt9611_power_off(struct lt9611 *lt9611)
 {
-#if 1
 	int ret;
 	const struct reg_sequence off[] = {
 		{ 0xff, 0x81 },
@@ -756,9 +846,6 @@ static int lt9611_power_off(struct lt9611 *lt9611)
 		lt9611->power_on = false;
 
 	return ret;
-#else
-	return 0;
-#endif
 }
 #endif
 
@@ -851,35 +938,81 @@ static struct lt9611_mode *lt9611_find_mode(const struct drm_display_mode *mode)
 static enum drm_connector_status
 lt9611_connector_detect(struct drm_connector *connector, bool force)
 {
-#if 0
-	struct lt9611 *lt9611 = connector_to_lt9611(connector);
-	unsigned int reg_val = 0;
-	int connected = 0;
+	int hpd_status = 0;
+	struct lt9611 *pdata = connector_to_lt9611(connector);
 
-	l9611_write(lt9611->regmap, 0xff, 0x82);
-	lt9611_read(lt9611->regmap, 0x5e, &reg_val);
-	connected  = (reg_val & BIT(2));
-	dev_err(lt9611->dev, "connected = %x\n", connected);
+	if (force) {
+		hpd_status = lt9611_get_hpd_status(pdata);
+		if (hpd_status) {
+			// read_edid
+			lt9611_read_ext_edid(pdata);
+		}
+	}
+	if (hdmi_enable_output)
+		return connector_status_connected;
 
-	lt9611->status = connected ?  connector_status_connected :
-				connector_status_disconnected;
-
-	return lt9611->status;
-#else
-	return connector_status_connected;
-#endif
-	
+	return pdata->status;
+}
+static void lt9611_read_ext_edid(struct lt9611 *pdata)
+{
+	pr_err("Not Implement Yet\n");
+			//   if(extended_flag < 2) //no block 2, stop reading edid. 
+			// {
+			// 	printf("\r\n no block 2, stop reading edid");
+			// 	goto end; 
+			// }
+			// else
+			// {
+			// 	for(i=0;i< 8;i++) //  // block 2 & 3
+			// 	{
+			// 		HDMI_WriteI2C_Byte(0x05,i*32); //0x00 is EDID offset address
+			// 		HDMI_WriteI2C_Byte(0x07,0x76); //0x31
+			// 		HDMI_WriteI2C_Byte(0x07,0x74); //0x31
+			// 		HDMI_WriteI2C_Byte(0x07,0x77); //0x37
+			// 		Timer0_Delay1ms(5); // wait 5ms for reading edid data.
+			// 		if(HDMI_ReadI2C_Byte(0x40)&0x02) //KEY_DDC_ACCS_DONE=1
+			// 		{
+			// 			if(HDMI_ReadI2C_Byte(0x40)&0x50)//DDC No Ack or Abitration lost
+			// 			{
+			// 			 printf("\r\nread edid failed: no ack");
+			// 			 goto end;
+			// 			}
+			// 			else
+			// 			{
+			// 					printf("\r\n");
+			// 				for(j=0; j<32; j++)
+			// 					{
+			// 						edid_data = HDMI_ReadI2C_Byte(0x83);
+			// 						//Sink_EDID[256+i*32+j]= edid_data; // write edid data to Sink_EDID[];
+			// 						printf("%02bx,",edid_data);
+			// 					}
+			// 				if(i == 3)
+			// 				{
+			// 					if(extended_flag < 3) //no block 3, stop reading edid. 
+			// 					{
+			// 						printf("\r\n no block 3, stop reading edid");
+			// 						goto end; 
+			// 					}
+			// 				}
+			// 			}
+			// 		}
+			// 		else
+			// 		{
+			// 			printf("\r\nread edid failed: accs not done");
+			// 			goto end;
+			// 		}
+			// 	}
+			// }
 }
 
-#if 0
 static int lt9611_read_edid(struct lt9611 *lt9611)
 {
 	unsigned int temp;
 	int ret = 0;
-	int i, j;
+	int i, j, extended_flag, extend_num;
 
 	memset(lt9611->edid_buf, 0, EDID_SEG_SIZE);
-
+	mutex_lock(&lt9611->lock);
 	l9611_write(lt9611->regmap, 0xff, 0x85);
 	l9611_write(lt9611->regmap, 0x03, 0xc9);
 	l9611_write(lt9611->regmap, 0x04, 0xa0); /* 0xA0 is EDID device address */
@@ -887,10 +1020,10 @@ static int lt9611_read_edid(struct lt9611 *lt9611)
 	l9611_write(lt9611->regmap, 0x06, 0x20); /* length for read */
 	l9611_write(lt9611->regmap, 0x14, 0x7f);
 
-	for (i = 0 ; i < 8 ; i++) {
+	for (i = 0 ; i < 8 ; i++) {// 2 blocks edid lengh 128 * 2 = 256
 		l9611_write(lt9611->regmap, 0x05, i * 32); /* offset address */
 		l9611_write(lt9611->regmap, 0x07, 0x36);
-		l9611_write(lt9611->regmap, 0x07, 0x31);
+		l9611_write(lt9611->regmap, 0x07, 0x34); // pre 0x31
 		l9611_write(lt9611->regmap, 0x07, 0x37);
 		usleep_range(5000, 10000);
 
@@ -900,6 +1033,13 @@ static int lt9611_read_edid(struct lt9611 *lt9611)
 			for (j = 0; j < 32; j++) {
 				lt9611_read(lt9611->regmap, 0x83, &temp);
 				lt9611->edid_buf[i*32+j] = temp;
+				if ((i == 3) && (j == 30)) {
+					extended_flag = temp & 0x03;
+				}
+			}
+			if ((i == 3) && (extended_flag < 1)) {
+				dev_info(lt9611->dev, "Only have 1 part edid block end\n");
+				goto end;
 			}
 		} else if (temp & 0x50) { /* DDC No Ack or Abitration lost */
 			dev_err(lt9611->dev, "read edid failed: no ack\n");
@@ -911,12 +1051,23 @@ static int lt9611_read_edid(struct lt9611 *lt9611)
 			goto end;
 		}
 	}
-
+	lt9611->cec_support = true;
+	lt9611->edid_with_ext_blk = true;
+	lt9611->hdmi_mode = true;
+	extend_num = lt9611->edid_buf[0x7e];
+	if (extend_num == 0){
+		lt9611->cec_support = false;
+		lt9611->edid_with_ext_blk = false;
+		lt9611->hdmi_mode = false;
+	}
+	lt9611_read_ext_edid(lt9611);
 	dev_err(lt9611->dev, "read edid succeeded, checksum = 0x%x\n",
 		lt9611->edid_buf[255]);
 
 end:
+	l9611_write(lt9611->regmap, 0x03, 0xc2);
 	l9611_write(lt9611->regmap, 0x07, 0x1f);
+	mutex_unlock(&lt9611->lock);
 	return ret;
 }
 
@@ -924,36 +1075,152 @@ end:
 static int lt9611_get_edid_block(void *data, u8 *buf, unsigned int block,
 				  size_t len)
 {
-	struct lt9611 *lt9611 = data;
-	int ret;
+	struct lt9611 *pdata = data;
 
-	dev_err(lt9611->dev, "get edid block: block=%d, len=%d\n", block, (int)len);
+	dev_err(pdata->dev, "get edid block: block=%d, len=%d\n", block, (int)len);
+	if ((!pdata->edid_with_ext_blk) && (block != 0)) {
+		pr_info("No extension block, maybe connector is DVI interface.\n");
+		return 0;
+	}
+	memcpy(buf, pdata->edid_buf + block * 128, len);
+	return 0;
+}
 
-	if (len > 128)
-		return -EINVAL;
+void lt9611_helper_read_edid(struct lt9611 *pdata)
+{
+	struct cec_notifier *notify = pdata->cec_notifier;
+#ifdef LT9611_DEBUG
+	int num = 0;
+#endif
+	lt9611_read_edid(pdata);
+	pdata->edid = drm_do_get_edid(&pdata->connector,
+			lt9611_get_edid_block, pdata);
+#ifdef LT9611_DEBUG
+	for (num = 0; num < 2; num++) {
+		print_hex_dump(KERN_WARNING,
+			"" , DUMP_PREFIX_NONE, 16, 1,
+			pdata->edid_buf + num * 128,
+			EDID_LENGTH, false);
+	}
+	pr_err("pdata->edid=[%d]\n", (pdata->edid == NULL));
+#endif
+	// Get new CEC physical address after EDID changed.
+	if (pdata->cec_support && pdata->cec_hw_support)
+		cec_notifier_set_phys_addr_from_edid(notify, pdata->edid);
+}
 
-	/* support up to 1 extension block */
-	if (block > 1)
-		return -EINVAL;
+void lt9611_edid_work(struct work_struct *work)
+{
+	struct lt9611 *pdata = container_of(work, struct lt9611, edid_work);
 
-	if (block == 0) {
-		/* always read 2 edid blocks once */
-		ret = lt9611_read_edid(lt9611);
-		if (ret) {
-			dev_err(lt9611->dev, "edid read failed\n");
-			return ret;
+	pr_info("Reading edid.\n");
+
+	lt9611_helper_read_edid(pdata);
+}
+#define MODE_SIZE(m) ((m)->hdisplay * (m)->vdisplay)
+#define MODE_REFRESH_DIFF(c, t) (abs((c) - (t)))
+#define MODE_MAX_CLK  (297000)
+#define MODE_MAX_PANEL_SIZE  (3840 * 2160)
+static struct drm_display_mode * get_best_mode(struct drm_connector *connector)
+{
+	struct drm_display_mode *t, *cur_mode, *preferred_mode = NULL;
+	int cur_vrefresh, preferred_vrefresh;
+	int target_refresh = 60;
+	int target_min_refresh = 25;
+
+	if (list_empty(&connector->probed_modes))
+		return preferred_mode;
+
+	preferred_mode = list_first_entry(&connector->probed_modes,
+					struct drm_display_mode, head);
+	list_for_each_entry_safe(cur_mode, t, &connector->probed_modes, head) {
+        if (MODE_SIZE(cur_mode) == MODE_MAX_PANEL_SIZE 
+            && cur_mode->vrefresh >= target_refresh)
+			continue;
+
+		cur_mode->type &= ~DRM_MODE_TYPE_PREFERRED;
+		if(cur_mode->clock > MODE_MAX_CLK )
+			continue;
+		if(MODE_SIZE(cur_mode) > MODE_MAX_PANEL_SIZE )
+			continue;
+		if (cur_mode == preferred_mode)
+			continue;
+		cur_vrefresh = cur_mode->vrefresh ?
+			cur_mode->vrefresh : drm_mode_vrefresh(cur_mode);
+		if(cur_vrefresh < target_min_refresh)
+			continue;
+		/*Largest mode is preferred*/
+		if (MODE_SIZE(cur_mode) > MODE_SIZE(preferred_mode))
+			preferred_mode = cur_mode;
+
+		preferred_vrefresh = preferred_mode->vrefresh ?
+			preferred_mode->vrefresh :
+			drm_mode_vrefresh(preferred_mode);
+
+		/*At a given size, try to get closest to target refresh*/
+		if(MODE_SIZE(cur_mode) == MODE_SIZE(preferred_mode)) {
+			if ((MODE_REFRESH_DIFF(cur_vrefresh, target_refresh) <= MODE_REFRESH_DIFF(preferred_vrefresh, target_refresh) &&
+			(cur_vrefresh <= target_refresh) && (preferred_vrefresh <= target_refresh)))
+			{
+				preferred_mode = cur_mode;
+			}
+			if ((MODE_REFRESH_DIFF(cur_vrefresh, target_refresh) >= MODE_REFRESH_DIFF(preferred_vrefresh, target_refresh) &&
+			(cur_vrefresh >= target_refresh) && (preferred_vrefresh >= target_refresh)))
+			{
+				preferred_mode = cur_mode;
+			}
 		}
 	}
 
-	if (block % 2 == 0)
-		memcpy(buf, lt9611->edid_buf, len);
-	else
-		memcpy(buf, lt9611->edid_buf + 128, len);
-
-	return 0;
+	return preferred_mode;
 }
-#endif
 
+static void lt9611_choose_best_mode(struct drm_connector *connector)
+{
+	struct drm_display_mode *preferred_mode;
+	preferred_mode = get_best_mode(connector);
+	if (preferred_mode) {
+		pr_err("Prefered mode is %s fps=[%d]\n", preferred_mode->name,preferred_mode->vrefresh);
+		preferred_mode->type |= DRM_MODE_TYPE_PREFERRED;
+	}
+}
+static void lt9611_set_preferred_mode(struct drm_connector *connector)
+{
+	struct lt9611 *pdata = connector_to_lt9611(connector);
+	struct drm_display_mode *mode, *last_mode;
+	const char *string;
+	// FIRST, check manual set mode
+	if (pdata->fix_mode) {
+		list_for_each_entry(mode, &connector->probed_modes, head) {
+			mode->type &= ~DRM_MODE_TYPE_PREFERRED;
+			if (pdata->debug_mode.vdisplay == mode->vdisplay &&
+				pdata->debug_mode.hdisplay == mode->hdisplay &&
+				pdata->debug_mode.vrefresh == mode->vrefresh) {
+				mode->type |= DRM_MODE_TYPE_PREFERRED;
+			}
+		}
+	// if not check edid is vaild?
+	} else if (pdata->edid) {
+		lt9611_choose_best_mode(connector);
+	// if edid is invaild, check connector is connected
+	} else if (!of_property_read_string(pdata->dev->of_node,
+			"lt,preferred-mode", &string)) {
+		list_for_each_entry(mode,
+			&connector->probed_modes, head) {
+			mode->type &= ~DRM_MODE_TYPE_PREFERRED;
+			if (!strcmp(mode->name, string))
+				mode->type |=
+					DRM_MODE_TYPE_PREFERRED;
+		}
+	} else {
+		list_for_each_entry(mode,
+			&connector->probed_modes, head) {
+			mode->type &= ~DRM_MODE_TYPE_PREFERRED;
+			last_mode = mode;
+		}
+		last_mode->type |= DRM_MODE_TYPE_PREFERRED;
+	}
+}
 static int lt9611_connector_get_modes(struct drm_connector *connector)
 {
 #if 0
@@ -967,15 +1234,31 @@ static int lt9611_connector_get_modes(struct drm_connector *connector)
 	edid = drm_do_get_edid(connector, lt9611_get_edid_block, lt9611);
 	drm_connector_update_edid_property(connector, edid);
 	count = drm_add_edid_modes(connector, edid);
+	if (lt9611->cec_support && lt9611->cec_hw_support) {
+		cec_notifier_set_phys_addr_from_edid(
+				lt9611->cec_notifier, lt9611->edid);
+	}
 	kfree(edid);
 
 	return count;
 #else
 	struct lt9611 *lt9611 = connector_to_lt9611(connector);
+	struct drm_display_mode *mode, *m;
+	unsigned int count = 0;
 
 	dev_err(lt9611->dev, "get modes\n");
-
-	return 0;
+	list_for_each_entry(mode, &lt9611->mode_list, head) {
+		m = drm_mode_duplicate(connector->dev, mode);
+		if (!m) {
+			pr_err("failed to add hdmi mode %dx%d\n",
+				mode->hdisplay, mode->vdisplay);
+			break;
+		}
+		drm_mode_probed_add(connector, m);
+	}
+	count = lt9611->num_of_modes;
+	lt9611_set_preferred_mode(connector);
+	return count;
 #endif
 }
 
@@ -992,31 +1275,12 @@ static void lt9611_bridge_enable(struct drm_bridge *bridge)
 {
 #if 1
 	struct lt9611 *lt9611 = bridge_to_lt9611(bridge);
-	const struct reg_sequence on[] = {
-		{ 0xff, 0x81 },
-		{ 0x23, 0x40 },
-		{ 0x30, 0xea },
-	};
-
 	dev_err(lt9611->dev, "bridge enable\n");
-
-	if (lt9611_power_on(lt9611)) {
-		dev_err(lt9611->dev, "power on failed\n");
-		return;
-	}
-
-	dev_err(lt9611->dev, "video on\n");
-
-	lt9611_mipi_input_analog(lt9611);
-	lt9611_hdmi_tx_digital(lt9611);
-	lt9611_hdmi_tx_phy(lt9611);
 
 	msleep(500);
 
 	lt9611_video_check(lt9611);
-
-	/* Enable HDMI output */
-	lt9611_multi_reg_write(lt9611->regmap, on, ARRAY_SIZE(on));
+	lt9611_ctl_hdmi_output(lt9611, true);
 #else
 	struct lt9611 *lt9611 = bridge_to_lt9611(bridge);
 
@@ -1026,33 +1290,8 @@ static void lt9611_bridge_enable(struct drm_bridge *bridge)
 
 static void lt9611_bridge_disable(struct drm_bridge *bridge)
 {
-#if 1  
 	struct lt9611 *lt9611 = bridge_to_lt9611(bridge);
-	int ret;
-	const struct reg_sequence hdmi_off[] = {
-		{ 0xff, 0x81 },
-		{ 0x30, 0x00 },
-		{ 0x23, 0x80 },
-	};
-
-	dev_err(lt9611->dev, "bridge disable\n");
-
-	/* Disable HDMI output */
-	ret = lt9611_multi_reg_write(lt9611->regmap, hdmi_off, ARRAY_SIZE(hdmi_off));
-	if (ret) {
-		dev_err(lt9611->dev, "video on failed\n");
-		return;
-	}
-
-	if (lt9611_power_off(lt9611)) {
-		dev_err(lt9611->dev, "power on failed\n");
-		return;
-	}
-#else
-	struct lt9611 *lt9611 = bridge_to_lt9611(bridge);
-
-	dev_err(lt9611->dev, "bridge disable\n");
-#endif
+	lt9611_on(lt9611, false);
 }
 
 static struct drm_connector_helper_funcs lt9611_bridge_connector_helper_funcs = {
@@ -1183,7 +1422,7 @@ static void lt9611_bridge_pre_enable(struct drm_bridge *bridge)
 	struct lt9611 *lt9611 = bridge_to_lt9611(bridge);
 
 	dev_err(lt9611->dev, "bridge pre_enable\n");
-
+	lt9611_on(lt9611, true);
 #if 0
 	l9611_write(lt9611->regmap, 0xff, 0x80);
 	l9611_write(lt9611->regmap, 0xee, 0x01);
@@ -1227,12 +1466,12 @@ static void lt9611_bridge_mode_set(struct drm_bridge *bridge,
 		lt9611->vic = avi_frame.video_code;
 	}
 #else
-	struct lt9611 *lt9611 = bridge_to_lt9611(bridge);
+	struct lt9611 *pdata = bridge_to_lt9611(bridge);
 
-	dev_err(lt9611->dev, "bridge mode_set: hdisplay=%d, vdisplay=%d, vrefresh=%d, clock=%d\n",
+	dev_err(pdata->dev, "bridge mode_set: hdisplay=%d, vdisplay=%d, vrefresh=%d, clock=%d\n",
 		adj_mode->hdisplay, adj_mode->vdisplay,
 		adj_mode->vrefresh, adj_mode->clock);
-
+	drm_mode_copy(&pdata->curr_mode, adj_mode);
 	if (adj_mode->hdisplay == 3840 && adj_mode->vdisplay == 2160 && adj_mode->vrefresh == 30) {
 		video_format = VIDEO_3840x2160_30HZ;
 	} else {
@@ -1252,6 +1491,147 @@ static const struct drm_bridge_funcs lt9611_bridge_funcs = {
 	.mode_set = lt9611_bridge_mode_set,
 };
 
+static void lt9611_parse_dt_modes(struct device_node *np,
+					struct list_head *head,
+					u32 *num_of_modes)
+{
+	int rc = 0;
+	struct drm_display_mode *mode;
+	u32 mode_count = 0;
+	struct device_node *node = NULL;
+	struct device_node *root_node = NULL;
+	u32 h_front_porch, h_pulse_width, h_back_porch;
+	u32 v_front_porch, v_pulse_width, v_back_porch;
+	bool h_active_high, v_active_high;
+	u32 flags = 0;
+
+	root_node = of_get_child_by_name(np, "lt,customize-modes");
+	if (!root_node) {
+		root_node = of_parse_phandle(np, "lt,customize-modes", 0);
+		if (!root_node) {
+			pr_info("No entry present for lt,customize-modes\n");
+			return;
+		}
+	}
+
+	for_each_child_of_node(root_node, node) {
+		rc = 0;
+		mode = kzalloc(sizeof(*mode), GFP_KERNEL);
+		if (!mode) {
+			pr_err("Out of memory\n");
+			rc =  -ENOMEM;
+			continue;
+		}
+
+		rc = of_property_read_u32(node, "lt,mode-h-active",
+						&mode->hdisplay);
+		if (rc) {
+			pr_err("failed to read h-active, rc=%d\n", rc);
+			goto fail;
+		}
+
+		rc = of_property_read_u32(node, "lt,mode-h-front-porch",
+						&h_front_porch);
+		if (rc) {
+			pr_err("failed to read h-front-porch, rc=%d\n", rc);
+			goto fail;
+		}
+
+		rc = of_property_read_u32(node, "lt,mode-h-pulse-width",
+						&h_pulse_width);
+		if (rc) {
+			pr_err("failed to read h-pulse-width, rc=%d\n", rc);
+			goto fail;
+		}
+
+		rc = of_property_read_u32(node, "lt,mode-h-back-porch",
+						&h_back_porch);
+		if (rc) {
+			pr_err("failed to read h-back-porch, rc=%d\n", rc);
+			goto fail;
+		}
+
+		h_active_high = of_property_read_bool(node,
+						"lt,mode-h-active-high");
+
+		rc = of_property_read_u32(node, "lt,mode-v-active",
+						&mode->vdisplay);
+		if (rc) {
+			pr_err("failed to read v-active, rc=%d\n", rc);
+			goto fail;
+		}
+
+		rc = of_property_read_u32(node, "lt,mode-v-front-porch",
+						&v_front_porch);
+		if (rc) {
+			pr_err("failed to read v-front-porch, rc=%d\n", rc);
+			goto fail;
+		}
+
+		rc = of_property_read_u32(node, "lt,mode-v-pulse-width",
+						&v_pulse_width);
+		if (rc) {
+			pr_err("failed to read v-pulse-width, rc=%d\n", rc);
+			goto fail;
+		}
+
+		rc = of_property_read_u32(node, "lt,mode-v-back-porch",
+						&v_back_porch);
+		if (rc) {
+			pr_err("failed to read v-back-porch, rc=%d\n", rc);
+			goto fail;
+		}
+
+		v_active_high = of_property_read_bool(node,
+						"lt,mode-v-active-high");
+
+		rc = of_property_read_u32(node, "lt,mode-refresh-rate",
+						&mode->vrefresh);
+		if (rc) {
+			pr_err("failed to read refresh-rate, rc=%d\n", rc);
+			goto fail;
+		}
+
+		rc = of_property_read_u32(node, "lt,mode-clock-in-khz",
+						&mode->clock);
+		if (rc) {
+			pr_err("failed to read clock, rc=%d\n", rc);
+			goto fail;
+		}
+
+		mode->hsync_start = mode->hdisplay + h_front_porch;
+		mode->hsync_end = mode->hsync_start + h_pulse_width;
+		mode->htotal = mode->hsync_end + h_back_porch;
+		mode->vsync_start = mode->vdisplay + v_front_porch;
+		mode->vsync_end = mode->vsync_start + v_pulse_width;
+		mode->vtotal = mode->vsync_end + v_back_porch;
+		if (h_active_high)
+			flags |= DRM_MODE_FLAG_PHSYNC;
+		else
+			flags |= DRM_MODE_FLAG_NHSYNC;
+		if (v_active_high)
+			flags |= DRM_MODE_FLAG_PVSYNC;
+		else
+			flags |= DRM_MODE_FLAG_NVSYNC;
+		mode->flags = flags;
+
+		if (!rc) {
+			mode_count++;
+			list_add_tail(&mode->head, head);
+		}
+
+		drm_mode_set_name(mode);
+fail:
+		if (rc) {
+			kfree(mode);
+			continue;
+		}
+	}
+
+	if (num_of_modes)
+		*num_of_modes = mode_count;
+}
+
 static int lt9611_parse_dt(struct device *dev,
 	struct lt9611 *lt9611)
 {
@@ -1263,9 +1643,12 @@ static int lt9611_parse_dt(struct device *dev,
 	}
 
 	lt9611->dsi1_node = of_graph_get_remote_node(dev->of_node, 1, -1);
-
+	lt9611->cec_hw_support = of_property_read_bool(dev->of_node, "lt,cec-support");
 	lt9611->ac_mode = of_property_read_bool(dev->of_node, "lt,ac-mode");
-	dev_err(lt9611->dev, "ac_mode=%d\n", lt9611->ac_mode);
+	INIT_LIST_HEAD(&lt9611->mode_list);
+	lt9611_parse_dt_modes(dev->of_node,
+			&lt9611->mode_list, &lt9611->num_of_modes);
+	dev_err(lt9611->dev, "ac_mode=%d hw_cec_support=%d\n", lt9611->ac_mode, lt9611->cec_hw_support);
 
 	return 0;
 }
@@ -1346,108 +1729,782 @@ static void lt9611_LowPower_mode(struct lt9611 *lt9611, bool on)
 	}
 }
 
-static void lt9611_HDP_Interrupt_Handle(struct lt9611 *lt9611)
+static void lt9611_ctl_hdmi_output(struct lt9611 *pdata, bool enable)
 {
-	unsigned int reg;
-
-	l9611_write(lt9611->regmap, 0xff, 0x82);
-	l9611_write(lt9611->regmap, 0x07, 0xff); //clear3
-	l9611_write(lt9611->regmap, 0x07, 0x3f); //clear3
-
-	/* Disable HDMI output */
-	l9611_write(lt9611->regmap, 0xff, 0x81);
-	l9611_write(lt9611->regmap, 0x30, 0x00);
-	l9611_write(lt9611->regmap, 0x23, 0x80);
-
-	l9611_write(lt9611->regmap, 0xff, 0x82);
-	lt9611_read(lt9611->regmap, 0x5e, &reg);
-
-	if((reg & 0x04) == 0x04) {
-		pr_err("[litt]%s: %d\n", __func__, __LINE__);
-		detect = 1;
-		msleep(10);
-		l9611_write(lt9611->regmap, 0xff, 0x82);
-		lt9611_read(lt9611->regmap, 0x5e, &reg);
-		if((reg & 0x04) == 0x04) {
-			lt9611_LowPower_mode(lt9611, 0);
-			msleep(500);
-
-			lt9611_video_check(lt9611);
-			lt9611_pll_setup(lt9611, NULL);
-			lt9611_pcr_setup(lt9611, NULL);
-			lt9611_mipi_video_setup(lt9611, NULL);
-
-			l9611_write(lt9611->regmap, 0xff, 0x83);
-			l9611_write(lt9611->regmap, 0x26, pcr_m_ex);
-
-			l9611_write(lt9611->regmap, 0xff, 0x80);
-			l9611_write(lt9611->regmap, 0x11, 0x5a);
-			msleep(10);
-			l9611_write(lt9611->regmap, 0x11, 0xfa); //Pcr reset
-
-			lt9611_hdmi_tx_digital(lt9611);
-
-			/* Enable HDMI output */
-			l9611_write(lt9611->regmap, 0xff, 0x81);
-			l9611_write(lt9611->regmap, 0x23, 0x40);
-
-			l9611_write(lt9611->regmap, 0xff, 0x82);
-			l9611_write(lt9611->regmap, 0xde, 0x20);
-			l9611_write(lt9611->regmap, 0xde, 0xe0);
-
-			l9611_write(lt9611->regmap, 0xff, 0x80);
-			l9611_write(lt9611->regmap, 0x18, 0xdc);
-			l9611_write(lt9611->regmap, 0x18, 0xfc);
-			l9611_write(lt9611->regmap, 0x16, 0xf1);
-			l9611_write(lt9611->regmap, 0x16, 0xf3);
-			l9611_write(lt9611->regmap, 0x11, 0x5a); //Pcr reset
-			l9611_write(lt9611->regmap, 0x11, 0xfa);
-
-			l9611_write(lt9611->regmap, 0xff, 0x81);
-			l9611_write(lt9611->regmap, 0x30, 0xea);
-		}
+	if (enable) {
+		/* Enable HDMI output */
+		l9611_write(pdata->regmap, 0xff, 0x81);
+		l9611_write(pdata->regmap, 0x23, 0x40);
+		l9611_write(pdata->regmap, 0xff, 0x82);
+		l9611_write(pdata->regmap, 0xde, 0x20);
+		l9611_write(pdata->regmap, 0xff, 0x80);
+		l9611_write(pdata->regmap, 0x18, 0xdc); /* txpll sw rst */
+		l9611_write(pdata->regmap, 0x18, 0xfc);
+		l9611_write(pdata->regmap, 0x16, 0xf1); /* txpll calibration rest */ 
+		l9611_write(pdata->regmap, 0x16, 0xf3);
+		l9611_write(pdata->regmap, 0x11, 0x5a); //Pcr reset
+		l9611_write(pdata->regmap, 0x11, 0xfa);
+		l9611_write(pdata->regmap, 0xff, 0x81);
+		l9611_write(pdata->regmap, 0x30, 0xea);
 	} else {
-		pr_err("[litt]%s: %d\n", __func__, __LINE__);
-		detect = 0;
-		lt9611_LowPower_mode(lt9611, 1);
+		/* Disable HDMI output */
+		l9611_write(pdata->regmap, 0xff, 0x81);
+		l9611_write(pdata->regmap, 0x30, 0x00);
+		l9611_write(pdata->regmap, 0x23, 0x80);
+	}
+	// HDCP Func TBD
+	// if(lt9611.hdcp_encryption == hdcp_enable) {
+	// 	LT9611_HDCP_Enable();
+	// } else {
+	// 	LT9611_HDCP_Disable();
+	// }
+}
+
+static int lt9611_get_hpd_status(struct lt9611 *pdata)
+{
+	unsigned int detect = 0;
+	l9611_write(pdata->regmap, 0xff, 0x82);
+	lt9611_read(pdata->regmap, 0x5e, &detect);
+	if (detect & BIT(2)) {
+		pdata->hpd_status = 1;
+		pdata->status = connector_status_connected;
+	} else {
+		pdata->hpd_status = 0;
+		pdata->status = connector_status_disconnected;
+	}
+
+	return pdata->hpd_status;
+}
+
+static void lt9611_cec_interrupt_handle(struct lt9611 *pdata)
+{
+	u8 cec_msg_status = 0;
+	if (pdata->cec_hw_support) {
+		cec_msg_status = pdata->cec_status;
+		if (cec_msg_status & BIT(0)) {
+			cec_transmit_attempt_done(pdata->cec_adapter, CEC_TX_STATUS_OK);
+			dev_dbg(pdata->dev, "CEC_TX_STATUS_OK\n");
+		} else if (cec_msg_status & BIT(2)) {
+			cec_transmit_attempt_done(pdata->cec_adapter,
+						CEC_TX_STATUS_NACK);
+			dev_dbg(pdata->dev, "CEC_TX_STATUS_NACK\n");
+		}
+		if (pdata->hpd_status)
+			cec_queue_pin_hpd_event(pdata->cec_adapter, true, 0);
+		else {
+			cec_notifier_phys_addr_invalidate(pdata->cec_notifier);
+			cec_queue_pin_hpd_event(pdata->cec_adapter, false, 0);
+		}
+		// If cec interrupted and cec ready,
+		// then call cec workqueue to process cec message.
+		if (pdata->cec_status)
+			queue_work(pdata->cec_wq, &pdata->cec_work);
+	} else {
+		dev_info(pdata->dev, "HDMI CEC not support yet, ignore\n");
+	}
+}
+
+void LT9611_PLL(struct lt9611 *pdata)
+{
+    u32 pclk;
+    unsigned int pll_lock_flag, cal_done_flag, band_out;
+    unsigned int hdmi_post_div;
+    u8 i;
+    pclk = pdata->curr_mode.clock;
+    dev_info(pdata->dev, "LT9611_PLL: set rx pll = %u\n", pclk);
+    l9611_write(pdata->regmap, 0xff, 0x81);
+    l9611_write(pdata->regmap, 0x23, 0x40);
+    l9611_write(pdata->regmap, 0x24, 0x62);
+    l9611_write(pdata->regmap, 0x25, 0x80);
+    l9611_write(pdata->regmap, 0x26, 0x55);
+    l9611_write(pdata->regmap, 0x2c, 0x37);
+    l9611_write(pdata->regmap, 0x2f, 0x01);
+    l9611_write(pdata->regmap, 0x27, 0x66);
+    l9611_write(pdata->regmap, 0x28, 0x88);
+    l9611_write(pdata->regmap, 0x2a, 0x20);
+    if (pclk > 150000) {
+        l9611_write(pdata->regmap, 0x2d, 0x88);
+        hdmi_post_div = 0x01;
+    } else if (pclk > 80000) {
+        l9611_write(pdata->regmap, 0x2d, 0x99);
+        hdmi_post_div = 0x02;
+    } else {
+        l9611_write(pdata->regmap, 0x2d, 0xaa);
+        hdmi_post_div = 0x04;
+    }
+    g_pcr_m = (u8)((pclk * 5 * hdmi_post_div) / 27000);
+    g_pcr_m--;
+    dev_info(pdata->dev, "LT9611_PLL: g_pcr_m = 0x%x, hdmi_post_div = %d\n", g_pcr_m, hdmi_post_div);
+    l9611_write(pdata->regmap, 0xff, 0x83);
+    l9611_write(pdata->regmap, 0x2d, 0x40);
+    l9611_write(pdata->regmap, 0x31, 0x08);
+    l9611_write(pdata->regmap, 0x26, 0x80 | g_pcr_m);
+    pclk = pclk / 2;
+    l9611_write(pdata->regmap, 0xff, 0x82);
+    l9611_write(pdata->regmap, 0xe3, pclk / 65536);
+    pclk = pclk % 65536;
+    l9611_write(pdata->regmap, 0xe4, pclk / 256);
+    l9611_write(pdata->regmap, 0xe5, pclk % 256);
+    l9611_write(pdata->regmap, 0xde, 0x20);
+    l9611_write(pdata->regmap, 0xde, 0xe0);
+    l9611_write(pdata->regmap, 0xff, 0x80);
+    l9611_write(pdata->regmap, 0x11, 0x5a);
+    l9611_write(pdata->regmap, 0x11, 0xfa);
+    l9611_write(pdata->regmap, 0x16, 0xf2);
+    l9611_write(pdata->regmap, 0x18, 0xdc);
+    l9611_write(pdata->regmap, 0x18, 0xfc);
+    l9611_write(pdata->regmap, 0x16, 0xf3);
+    // pll lock status
+    for (i = 0; i < 6; i++) {
+        l9611_write(pdata->regmap, 0xff, 0x80);
+        l9611_write(pdata->regmap, 0x16, 0xe3);
+        l9611_write(pdata->regmap, 0x16, 0xf3);
+        l9611_write(pdata->regmap, 0xff, 0x82);
+        lt9611_read(pdata->regmap, 0xe7, &cal_done_flag);
+        lt9611_read(pdata->regmap, 0xe6, &band_out);
+        lt9611_read(pdata->regmap, 0x15, &pll_lock_flag);
+        if ((pll_lock_flag & 0x80) && (cal_done_flag & 0x80) && (band_out != 0xff)) {
+            dev_info(pdata->dev, "LT9611_PLL: HDMI pll locked, band out: 0x%x\n", band_out);
+            break;
+        } else {
+            l9611_write(pdata->regmap, 0xff, 0x80);
+            l9611_write(pdata->regmap, 0x11, 0x5a);
+            l9611_write(pdata->regmap, 0x11, 0xfa);
+            l9611_write(pdata->regmap, 0x16, 0xf2);
+            l9611_write(pdata->regmap, 0x18, 0xdc);
+            l9611_write(pdata->regmap, 0x18, 0xfc);
+            l9611_write(pdata->regmap, 0x16, 0xf3);
+            dev_warn(pdata->dev, "LT9611_PLL: HDMI pll unlocked, reset pll\n");
+        }
+    }
+}
+void LT9611_MIPI_Pcr(struct lt9611 *pdata)
+{
+	u8 POL;
+	u16 hact;
+	struct drm_display_mode *mode = &pdata->curr_mode;
+	unsigned int settle_cnt;
+	hact = mode->hdisplay;
+	POL = ((mode->flags & DRM_MODE_FLAG_PHSYNC) ? 0x02 : 0x00) |
+			((mode->flags & DRM_MODE_FLAG_PVSYNC) ? 0x01 : 0x00);
+	POL = ~POL;
+	POL &= 0x03;
+	l9611_write(pdata->regmap, 0xff, 0x83);
+	lt9611_read(pdata->regmap, 0xA0, &settle_cnt);
+	dev_err(pdata->dev,"Settle_cnt(Before) = 0x%2x\n", settle_cnt);
+	if (settle_cnt > 0x40) {
+		settle_cnt = 0x06;
+	} else {
+		settle_cnt /= 2;
+	}
+	dev_err(pdata->dev,"Settle_cnt(After) = 0x%2x\n", settle_cnt);
+	l9611_write(pdata->regmap, 0x02, settle_cnt);
+	l9611_write(pdata->regmap, 0x06, settle_cnt);
+	l9611_write(pdata->regmap, 0x0b, 0x01); // vsync read delay(reference value)
+	l9611_write(pdata->regmap, 0x0c, 0x10);
+	l9611_write(pdata->regmap, 0x48, 0x00); // de mode delay
+	l9611_write(pdata->regmap, 0x49, 0x81); // =1/4 hact
+	// stage 1
+	l9611_write(pdata->regmap, 0x21, 0x4a); // bit[3:0] step[11:8]
+	l9611_write(pdata->regmap, 0x24, 0x71); // bit[7:4]v/h/de mode; line for clk stb[11:8]
+	l9611_write(pdata->regmap, 0x25, 0x30); // line for clk stb[7:0]
+	l9611_write(pdata->regmap, 0x2a, 0x01); // clk stable in
+	// stage 2
+	l9611_write(pdata->regmap, 0x4a, 0x40); // offset //0x10
+	l9611_write(pdata->regmap, 0x1d, (0x10 | POL)); // PCR de mode step setting.
+	lt9611_mipi_video_setup(pdata);
+	l9611_write(pdata->regmap, 0xff, 0x83);
+	l9611_write(pdata->regmap, 0x26, g_pcr_m);
+	l9611_write(pdata->regmap, 0xff, 0x80);
+	l9611_write(pdata->regmap, 0x11, 0x5a); // Pcr reset
+	l9611_write(pdata->regmap, 0x11, 0xfa);
+}
+static unsigned int gcd(unsigned int a, unsigned int b)
+{
+    while (b != 0) {
+        unsigned int t = b;
+        b = a % b;
+        a = t;
+    }
+    return a;
+}
+
+static enum lt9611_aspect_ratio_type calculate_aspect_ratio(const struct drm_display_mode *mode)
+{
+    unsigned int width = mode->hdisplay;
+    unsigned int height = mode->vdisplay;
+    unsigned int divisor, aspect_width, aspect_height;
+    divisor = gcd(width, height);
+    aspect_width = width / divisor;
+    aspect_height = height / divisor;
+		
+    printk(KERN_INFO "Aspect Ratio: %u:%u\n", aspect_width, aspect_height);
+
+	if (aspect_width == 4 && aspect_height == 3) {
+		return RATIO_4_3;
+	} else if (aspect_width == 16 && aspect_height == 9) {
+		return RATIO_16_9;
+	} else {
+		return RATIO_UNKOWN;
+	}
+}
+void LT9611_HDMI_TX_Digital(struct lt9611 *pdata)
+{
+	u8 vic = drm_match_cea_mode(&pdata->curr_mode);
+	u8 aspect_ratio = calculate_aspect_ratio(&pdata->curr_mode);
+	u8 pb0, pb2, pb4;
+	u8 infoFrame_en;
+	infoFrame_en = (AIF_PKT_EN | AVI_PKT_EN | SPD_PKT_EN);
+	dev_info(pdata->dev, "%s: infoFrame_en = 0x%02x\n", __func__, infoFrame_en);
+	pb2 = (aspect_ratio << 4) + 0x08;
+	pb4 = vic;
+	pb0 = ((pb2 + pb4) <= 0x5f) ? (0x5f - pb2 - pb4) : (0x15f - pb2 - pb4);
+	l9611_write(pdata->regmap, 0xff, 0x82);
+	if (pdata->hdmi_mode) {
+		l9611_write(pdata->regmap, 0xd6, 0x8e); // sync polarity
+		dev_info(pdata->dev, "%s: HDMI mode = HDMI\n",__func__);
+	} else {
+		l9611_write(pdata->regmap, 0xd6, 0x0e); // sync polarity
+		dev_info(pdata->dev, "%s: HDMI mode = DVI\n",__func__);
+	}
+	// USE i2s
+	l9611_write(pdata->regmap, 0xd7, 0x04);
+	// AVI
+	l9611_write(pdata->regmap, 0xff, 0x84);
+	l9611_write(pdata->regmap, 0x43, pb0);   // AVI_PB0
+	l9611_write(pdata->regmap, 0x45, pb2);  // AVI_PB2
+	l9611_write(pdata->regmap, 0x47, pb4);  // AVI_PB4
+	l9611_write(pdata->regmap, 0xff, 0x84);
+	l9611_write(pdata->regmap, 0x10, 0x02); // data island
+	l9611_write(pdata->regmap, 0x12, 0x64); // act_h_blank
+	// VS_IF, 4k 30hz need send VS_IF packet.
+	if (vic == 95) {
+		l9611_write(pdata->regmap, 0xff, 0x84);
+		l9611_write(pdata->regmap, 0x3d, infoFrame_en | UD0_PKT_EN); // UD1 infoframe enable
+		l9611_write(pdata->regmap, 0x74, 0x81);  // HB0
+		l9611_write(pdata->regmap, 0x75, 0x01);  // HB1
+		l9611_write(pdata->regmap, 0x76, 0x05);  // HB2
+		l9611_write(pdata->regmap, 0x77, 0x49);  // PB0
+		l9611_write(pdata->regmap, 0x78, 0x03);  // PB1
+		l9611_write(pdata->regmap, 0x79, 0x0c);  // PB2
+		l9611_write(pdata->regmap, 0x7a, 0x00);  // PB3
+		l9611_write(pdata->regmap, 0x7b, 0x20);  // PB4
+		l9611_write(pdata->regmap, 0x7c, 0x01);  // PB5
+	} else {
+		l9611_write(pdata->regmap, 0xff, 0x84);
+		l9611_write(pdata->regmap, 0x3d, infoFrame_en); // UD1 infoframe enable
+	}
+	if (infoFrame_en & SPD_PKT_EN) {
+		l9611_write(pdata->regmap, 0xff, 0x84);
+		l9611_write(pdata->regmap, 0xc0, 0x00);  // HB0
+		l9611_write(pdata->regmap, 0xc1, 0x00);  // HB1
+		l9611_write(pdata->regmap, 0xc2, 0x00);  // HB2
+		l9611_write(pdata->regmap, 0xc3, 0x00);  // PB0
+		l9611_write(pdata->regmap, 0xc4, 0x00);  // PB1
+		l9611_write(pdata->regmap, 0xc5, 0x00);  // PB2
+		l9611_write(pdata->regmap, 0xc6, 0x00);  // PB3
+		l9611_write(pdata->regmap, 0xc7, 0x00);  // PB4
+		l9611_write(pdata->regmap, 0xc8, 0x00);  // PB5
 	}
 }
 
 static void lt9611_on(struct lt9611 *lt9611, bool on)
 {
 	if (on) {
-		lt9611_power_on(lt9611);
-
-		lt9611_mipi_input_analog(lt9611);
-		lt9611_mipi_input_digital(lt9611, NULL);
-		lt9611_hdmi_tx_phy(lt9611);
-		
-		msleep(200);
-		lt9611_HDP_Interrupt_Handle(lt9611);
+		LT9611_PLL(lt9611);
+		LT9611_MIPI_Pcr(lt9611);
+		LT9611_HDMI_TX_Digital(lt9611);
 	} else {
-		/* Disable HDMI output */
-		l9611_write(lt9611->regmap, 0xff, 0x81);
-		l9611_write(lt9611->regmap, 0x30, 0x00);
-		l9611_write(lt9611->regmap, 0x23, 0x80);
+		lt9611_ctl_hdmi_output(lt9611, on);
 	}
 }
 
 static ssize_t detect_info_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
-	return snprintf(buf, 4, "%d\n", detect);
+	struct lt9611 *pdata = dev_get_drvdata(dev);
+	return snprintf(buf, 4, "%d\n", pdata->hpd_status);
+}
+
+static ssize_t send_cec_msg_store(struct device *dev,
+		struct device_attribute *attr, const char *buf,
+		size_t count)
+{
+	int i, value;
+	u8 len = (u8) strlen(buf);
+	__u8 msg[CEC_MAX_MSG_SIZE];
+	size_t j;
+	char hex[3];
+	struct lt9611 *pdata = dev_get_drvdata(dev);
+
+	if (!pdata) {
+		pr_err("lt9611 pdata is NULL\n");
+		return -EINVAL;
+	}
+
+	memset(msg, 0, CEC_MAX_MSG_SIZE);
+
+	len = (len > CEC_MAX_MSG_SIZE) ? 16 : len;
+
+	for (j = 0; j < len/2; j++) {
+        strncpy(hex, buf + j*2, 2);
+        hex[2] = '\0';
+
+		sscanf(hex, "%x", &value);
+		msg[j] = (__u8)value;
+    }
+
+	mutex_lock(&pdata->lock);
+	l9611_write(pdata->regmap, 0xff, 0x86);
+	l9611_write(pdata->regmap, 0xf5, 0x01); // Lock rx data buff
+	l9611_write(pdata->regmap, 0xf4, len);
+
+	for (i = 0; i < len; i++)
+		l9611_write(pdata->regmap, 0xe4 + i, msg[i]);
+
+	l9611_write(pdata->regmap, 0xf9, 0x03); // Start send message
+	mdelay(25 * i); // Wait for HDMI device
+    l9611_write(pdata->regmap, 0xf5, 0x00); //unlock rx data buff
+	l9611_write(pdata->regmap, 0xf9, 0x02);
+	mutex_unlock(&pdata->lock);
+
+	/* To check what message sent from Android HAL. */
+	for (i = 0; i < len/2; i++)
+		pr_alert("transmitting msg[%d] = %x\n", i, msg[i]);
+	return count;
+}
+
+static ssize_t get_hpd_stat_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct lt9611 *pdata = dev_get_drvdata(dev);
+
+	return scnprintf(buf, 2, "%d\n", (pdata->hpd_status)?1:0);
+}
+
+static ssize_t enable_hdmi_output_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct lt9611 *pdata = dev_get_drvdata(dev);
+	if (!pdata) {
+		pr_err("pdata is NULL\n");
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static ssize_t enable_hdmi_output_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf,
+				  size_t count)
+{
+	struct lt9611 *pdata = dev_get_drvdata(dev);
+	int ret;
+	bool val;
+
+	if (!pdata) {
+		pr_err("pdata is NULL\n");
+		return -EINVAL;
+	}
+
+	ret = kstrtobool(buf, &val);
+	if (ret) {
+		pr_err("Parse buf failed keep previous val\n");
+		return count;
+	}
+	hdmi_enable_output = val;
+	if (hdmi_enable_output) {
+		pr_info("Self adaption is off , Keep current resolution\n");
+		queue_work(pdata->wq, &pdata->hpd_work);
+	}
+
+	return count;
+}
+
+static ssize_t edid_buf_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	u8 *buffer;
+	int num = 0, valid_extensions = 0;
+	const u8 *ptr;
+	int len = 0;
+	int i;
+
+	struct lt9611 *pdata = dev_get_drvdata(dev);
+	if (!pdata) {
+		pr_err("pdata is NULL\n");
+		return -EINVAL;
+	}
+
+	if (pdata->status != connector_status_connected) {
+		for (i = 0; i < 256; i++) {
+			len += sprintf(buf+len, "00");
+			if (((i + 1) % 16) == 0) {
+				len += sprintf(buf+len, "\n");
+			} else {
+				len += sprintf(buf+len, " ");
+			}
+		}
+		return len;
+	}
+
+	buffer = pdata->edid_buf;
+	if (buffer[1] != 0xFF) {
+		// read edid manually
+		lt9611_read_edid(pdata);
+	}
+
+	valid_extensions = buffer[0x7e];
+
+	for (num = 0; num < 2; num++) {
+		if (num == 1 && valid_extensions == 0) {
+			break;
+		}
+
+		ptr = pdata->edid_buf + num * 128;
+		for (i = 0; i < EDID_LENGTH; i++) {
+			len += sprintf(buf+len, "%02x", ptr[i]);
+			if (((i + 1) % 16) == 0) {
+				len += sprintf(buf+len, "\n");
+			} else {
+				len += sprintf(buf+len, " ");
+			}
+		}
+	}
+
+	return len;
 }
 
 static DEVICE_ATTR_RO(detect_info);
+static DEVICE_ATTR_WO(send_cec_msg);
+static DEVICE_ATTR_RO(get_hpd_stat);
+static DEVICE_ATTR_RW(enable_hdmi_output);
+static DEVICE_ATTR_RO(edid_buf);
 
 static struct attribute *lt9611_sysfs_attrs[] = {
 	&dev_attr_detect_info.attr,
+	&dev_attr_send_cec_msg.attr,
+	&dev_attr_get_hpd_stat.attr,
+	&dev_attr_enable_hdmi_output.attr,
+	&dev_attr_edid_buf.attr,
 	NULL,
 };
 
 static struct attribute_group lt9611_sysfs_attr_grp = {
 	.attrs = lt9611_sysfs_attrs,
 };
+
+void lt9611_cec_logical_reset(struct lt9611 *pdata)
+{
+	l9611_write(pdata->regmap, 0xff, 0x80);
+	l9611_write(pdata->regmap, 0x15, 0xf1);
+	l9611_write(pdata->regmap, 0x15, 0xf9);
+}
+
+static int lt9611_cec_enable(struct cec_adapter *adap, bool enable)
+{
+	struct lt9611 *pdata = cec_get_drvdata(adap);
+
+	pdata->cec_en = enable;
+
+	if (!enable)
+		lt9611_cec_logical_reset(pdata);
+
+	return 0;
+}
+
+static int lt9611_cec_log_addr(struct cec_adapter *adap, u8 logical_addr)
+{
+	struct lt9611 *pdata = cec_get_drvdata(adap);
+
+	pdata->cec_log_addr = logical_addr & 0xF;
+	if (pdata->cec_log_addr != CEC_LOG_ADDR_INVALID) {
+		mutex_lock(&pdata->lock);
+		l9611_write(pdata->regmap, 0xff, 0x86);
+		switch(pdata->cec_log_addr) {
+			case 0:
+				l9611_write(pdata->regmap, 0xf7, 0x01);
+				l9611_write(pdata->regmap, 0xf8, 0x00);
+				break;
+			case 1:
+				l9611_write(pdata->regmap, 0xf7, 0x02);
+				l9611_write(pdata->regmap, 0xf8, 0x00);
+				break;
+
+			case 2:
+				l9611_write(pdata->regmap, 0xf7, 0x03);
+				l9611_write(pdata->regmap, 0xf8, 0x00);
+				break;
+
+			case 3:
+				l9611_write(pdata->regmap, 0xf7, 0x04);
+				l9611_write(pdata->regmap, 0xf8, 0x00);
+				break;
+
+			case 4:
+				l9611_write(pdata->regmap, 0xf7, 0x10);
+				l9611_write(pdata->regmap, 0xf8, 0x00);
+				break;
+
+			case 5:
+				l9611_write(pdata->regmap, 0xf7, 0x20);
+				l9611_write(pdata->regmap, 0xf8, 0x00);
+				break;
+
+			case 6:
+				l9611_write(pdata->regmap, 0xf7, 0x30);
+				l9611_write(pdata->regmap, 0xf8, 0x00);
+				break;
+
+			case 7:
+				l9611_write(pdata->regmap, 0xf7, 0x40);
+				l9611_write(pdata->regmap, 0xf8, 0x00);
+				break;
+
+			case 8:
+				l9611_write(pdata->regmap, 0xf7, 0x00);
+				l9611_write(pdata->regmap, 0xf8, 0x01);
+				break;
+
+			case 9:
+				l9611_write(pdata->regmap, 0xf7, 0x00);
+				l9611_write(pdata->regmap, 0xf8, 0x02);
+				break;
+
+			case 10:
+				l9611_write(pdata->regmap, 0xf7, 0x00);
+				l9611_write(pdata->regmap, 0xf8, 0x03);
+				break;
+
+			case 11:
+				l9611_write(pdata->regmap, 0xf7, 0x00);
+				l9611_write(pdata->regmap, 0xf8, 0x04);
+				break;
+
+			case 12:
+				l9611_write(pdata->regmap, 0xf7, 0x00);
+				l9611_write(pdata->regmap, 0xf8, 0x10);
+				break;
+
+			case 13:
+				l9611_write(pdata->regmap, 0xf7, 0x00);
+				l9611_write(pdata->regmap, 0xf8, 0x20);
+				break;
+
+			case 14:
+				l9611_write(pdata->regmap, 0xf7, 0x00);
+				l9611_write(pdata->regmap, 0xf8, 0x30);
+				break;
+
+			case 15:
+				l9611_write(pdata->regmap, 0xf7, 0x00);
+				l9611_write(pdata->regmap, 0xf8, 0x40);
+				break;
+
+			default:
+				break;
+		}
+		mutex_unlock(&pdata->lock);
+	}
+	return 0;
+}
+
+static int lt9611_cec_transmit(struct cec_adapter *adap, u8 attempts,
+		u32 signal_free_time, struct cec_msg *msg)
+{
+	int i;
+	struct lt9611 *pdata = cec_get_drvdata(adap);
+	u32 len = (msg->len > CEC_MAX_MSG_SIZE) ? 16 : msg->len;
+
+	mutex_lock(&pdata->lock);
+	l9611_write(pdata->regmap, 0xff, 0x86);
+	l9611_write(pdata->regmap, 0xf5, 0x01); // Lock rx data buff
+	l9611_write(pdata->regmap, 0xf4, len);
+
+	for (i = 0; i < len; i++)
+		l9611_write(pdata->regmap, 0xe4 + i, msg->msg[i]);
+	l9611_write(pdata->regmap, 0xf9, 0x03); // Start send message
+	mdelay(25 * i); // Wait for HDMI device
+    l9611_write(pdata->regmap, 0xf5, 0x00); //unlock rx data buff
+	l9611_write(pdata->regmap, 0xf9, 0x02);
+	mutex_unlock(&pdata->lock);
+
+	/* To check what message sent from Android HAL. */
+	for (i = 0; i < len; i++)
+		pr_alert("transmitting msg[%d] = %x\n", i, msg->msg[i]);
+
+	return 0;
+}
+
+struct cec_adap_ops lt9611_cec_ops = {
+	.adap_enable = lt9611_cec_enable,
+	.adap_log_addr = lt9611_cec_log_addr,
+	.adap_transmit = lt9611_cec_transmit,
+};
+
+static int lt9611_cec_adap_init(struct lt9611 *pdata)
+{
+	int ret = 0;
+	struct cec_adapter *adap = NULL;
+	unsigned int cec_flags = CEC_CAP_DEFAULTS;
+
+	if (!pdata) {
+		pr_err("invalid input\n");
+		return -EINVAL;
+	}
+	adap = cec_allocate_adapter(&lt9611_cec_ops, pdata,
+			"lt9611_cec", cec_flags, 1);
+	if (!adap) {
+		pr_err("cec adapter allocate failed\n");
+		return -ENOMEM;
+	}
+
+	pdata->cec_notifier = cec_notifier_get(pdata->dev);
+	if (!pdata->cec_notifier) {
+		pr_err("Get CEC notifier failed!\n");
+		cec_delete_adapter(adap);
+		pdata->cec_adapter = NULL;
+		pdata->cec_support = false;
+		pdata->cec_en = false;
+		return -ENOMEM;
+	}
+
+	ret = cec_register_adapter(adap, pdata->dev);
+	if (ret != 0) {
+		pr_err("Can't register cec adapter, cec function won't support.\n");
+		cec_delete_adapter(adap);
+		pdata->cec_adapter = NULL;
+		pdata->cec_support = false;
+		pdata->cec_en = false;
+	} else {
+		pr_info("CEC adapter registered successfully.\n");
+		pdata->cec_en = true;
+		pdata->cec_support = true;
+		pdata->cec_log_addr = CEC_LOG_ADDR_PLAYBACK_1;
+
+		pdata->cec_adapter = adap;
+		cec_register_cec_notifier(pdata->cec_adapter,
+					pdata->cec_notifier);
+	}
+	return ret;
+}
+
+int lt9611_read_cec_msg(struct lt9611 *pdata, struct cec_msg *msg)
+{
+	unsigned int cec_len, i;
+	int ret = 0;
+	struct i2c_client *client = pdata->client;
+	struct i2c_msg i2c_msg[CEC_MAX_MSG_SIZE * 2];
+
+	mutex_lock(&pdata->lock);
+	l9611_write(pdata->regmap, 0xff, 0x86);
+	l9611_write(pdata->regmap, 0xf5, 0x01); // Lock rx data buff
+	lt9611_read(pdata->regmap, 0xd3, &cec_len);
+	if (cec_len > CEC_MAX_MSG_SIZE) {
+		pr_err("ERROR: CEC message length = %u, will limit to %d\n",
+				cec_len, CEC_MAX_MSG_SIZE);
+		cec_len = CEC_MAX_MSG_SIZE;
+	}
+	if (cec_len == 0) {
+		pr_err("ERROR: CEC message length = %u, skip read CEC message.\n",
+				cec_len);
+		ret = -EINVAL;
+		goto end;
+	}
+	msg->len = cec_len;
+
+	for (i = 0; i < msg->len; i++) {
+		pdata->i2c_wbuf[i] = 0xd4 + i;
+		i2c_msg[i * 2].addr = client->addr;
+		i2c_msg[i * 2].flags = 0;
+		i2c_msg[i * 2].len = 1;
+		i2c_msg[i * 2].buf = &(pdata->i2c_wbuf[i]);
+		i2c_msg[i * 2 + 1].addr = client->addr;
+		i2c_msg[i * 2 + 1].flags = I2C_M_RD;
+		i2c_msg[i * 2 + 1].len = 1;
+		i2c_msg[i * 2 + 1].buf = &(msg->msg[i]);
+	}
+
+	if (i2c_transfer(client->adapter, i2c_msg, msg->len*2) != msg->len*2) {
+		pr_err("i2c read failed\n");
+		ret = -EIO;
+		goto end;
+	}
+end:
+	mutex_unlock(&pdata->lock);
+
+	/* To check what message received from HDMI Sink */
+	for (i = 0; i < msg->len; i++)
+		pr_alert("received msg[%d] = %x", i, msg->msg[i]);
+	return ret;
+}
+
+void lt9611_cec_work(struct work_struct *work)
+{
+	struct cec_msg cec_msg = {};
+	struct lt9611 *pdata = container_of(work, struct lt9611, cec_work);
+
+	if (!pdata->cec_status) {
+		pr_info("CEC message is receiving.\n");
+		return;
+	}
+	if (lt9611_read_cec_msg(pdata, &cec_msg) == 0)
+		cec_received_msg(pdata->cec_adapter, &cec_msg);
+}
+
+static int lt9611_enable_interrupts(struct lt9611 *pdata, enum lt9611_int_type type, bool on)
+{
+	switch (type) {
+		case HPD_INTERRUPT_ENABLE:
+			if (on) {
+				l9611_write(pdata->regmap, 0xff, 0x82);
+				l9611_write(pdata->regmap, 0x07, 0xff); //clear3
+				l9611_write(pdata->regmap, 0x07, 0x3f); //clear3
+				l9611_write(pdata->regmap, 0x03, 0x3f); //mask3  //Tx_det
+			} else {
+				l9611_write(pdata->regmap, 0xff, 0x82);
+				l9611_write(pdata->regmap, 0x07, 0xff); //clear3
+				l9611_write(pdata->regmap, 0x03, 0xff); //mask3  //Tx_det
+			}
+			break;
+		case VID_CHG_INTERRUPT_ENABLE:
+			if (on) {
+				l9611_write(pdata->regmap, 0xff, 0x82); 
+				l9611_write(pdata->regmap, 0x9e, 0xff); //clear vid chk irq
+				l9611_write(pdata->regmap, 0x9e, 0xf7); 
+				l9611_write(pdata->regmap, 0x04, 0xff); //clear0
+				l9611_write(pdata->regmap, 0x04, 0xfe); //clear0
+				l9611_write(pdata->regmap, 0x00, 0xfe); //mask0 vid_chk_IRQ
+			} else {
+				l9611_write(pdata->regmap, 0xff, 0x82);
+				l9611_write(pdata->regmap, 0x04, 0xff); //clear0
+				l9611_write(pdata->regmap, 0x00, 0xff); //mask0  //vid_chk_IRQ
+			}
+			break;
+		case CEC_INTERRUPT_ENABLE:
+			if (on) {
+				l9611_write(pdata->regmap, 0xff, 0x86);
+				l9611_write(pdata->regmap, 0xfa, 0x00); //cec interrup mask
+				l9611_write(pdata->regmap, 0xfc, 0x7f); //cec irq clr
+				l9611_write(pdata->regmap, 0xfc, 0x00);
+				/* cec irq init */
+				l9611_write(pdata->regmap, 0xff, 0x82);
+				l9611_write(pdata->regmap, 0x01, 0x7f); //mask bit[7]
+				l9611_write(pdata->regmap, 0x05, 0xff); //clr bit[7]
+				l9611_write(pdata->regmap, 0x05, 0x7f);
+			} else {
+				l9611_write(pdata->regmap, 0xff, 0x86);
+				l9611_write(pdata->regmap, 0xfa, 0xff); //cec interrup mask
+				l9611_write(pdata->regmap, 0xfc, 0x7f); //cec irq clr
+				/* cec irq init */
+				l9611_write(pdata->regmap, 0xff, 0x82);
+				l9611_write(pdata->regmap, 0x01, 0xff); //mask bit[7]
+				l9611_write(pdata->regmap, 0x05, 0xff); //clr bit[7]
+			}
+			break;
+	}
+	return 0;
+}
 
 static int lt9611_probe(struct i2c_client *client,
 	 const struct i2c_device_id *id)
@@ -1467,7 +2524,7 @@ static int lt9611_probe(struct i2c_client *client,
 
 	lt9611->dev = &client->dev;
 	lt9611->client = client;
-
+	hdmi_enable_output = true;
 	lt9611->regmap = devm_regmap_init_i2c(client, &lt9611_regmap_config);
 	if (IS_ERR(lt9611->regmap)) {
 		DRM_ERROR("regmap i2c init failed\n");
@@ -1495,15 +2552,23 @@ static int lt9611_probe(struct i2c_client *client,
 		return ret;
 
 	lt9611_reset(lt9611);
-
+	mutex_init(&lt9611->lock);
 	ret = lt9611_read_device_rev(lt9611);
 	if (ret) {
 		dev_err(dev, "failed to read chip rev\n");
 		goto err_disable_regulators;
 	}
-
-	lt9611_i2s_init(lt9611);
-
+	if (lt9611->cec_hw_support) {
+		// AmTran LT9611 CEC support,
+		ret = lt9611_cec_adap_init(lt9611);
+		pr_info("LT9611 works, no need to upgrade FW\n");
+		if (ret != 0) {
+			lt9611->cec_hw_support = false;
+			pr_err("LT9611 CEC initialize failed.\n");
+		} else {
+			pr_info("LT9611 CEC initialize success.\n");
+		}
+	}
 	ret = devm_request_threaded_irq(dev, client->irq, NULL,
 					lt9611_irq_thread_handler,
 					IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT, "lt9611", lt9611);
@@ -1524,16 +2589,28 @@ static int lt9611_probe(struct i2c_client *client,
 		pr_err("Error creating lt9611 wq\n");
 		goto err_disable_regulators;
 	}
-	INIT_WORK(&lt9611->work, lt9611_hpd_work);
+	INIT_WORK(&lt9611->hpd_work, lt9611_hpd_work);
 
-	//lt9611_enable_hpd_interrupts(lt9611);
+	INIT_WORK(&lt9611->edid_work, lt9611_edid_work);
 
+	lt9611->edid_wq = create_singlethread_workqueue("lt9611_edid_wk");
+	if (!lt9611->edid_wq) {
+		pr_err("Error creating lt9611 wq\n");
+		//goto err_i2c_prog;
+	}
+	if (lt9611->cec_hw_support) {
+		lt9611->cec_wq = create_singlethread_workqueue("lt9611_cec_workqueue");
+		if (!lt9611->cec_wq) {
+			pr_err("Error creating lt9611 cec workqueue\n");
+		}
+		INIT_WORK(&lt9611->cec_work, lt9611_cec_work);
+	}
+	lt9611_power_on(lt9611);
 	ret = sysfs_create_group(&dev->kobj, &lt9611_sysfs_attr_grp);
 	if (ret)
 		pr_err("%s: sysfs group creation failed %d\n", __func__, ret);
 
 	msleep(2000);
-	lt9611_on(lt9611, true);
 
 	return 0;
 
@@ -1551,6 +2628,10 @@ static int lt9611_remove(struct i2c_client *client)
 	struct lt9611 *lt9611 = i2c_get_clientdata(client);
 	struct device *dev = &client->dev;
 
+	lt9611_enable_interrupts(lt9611, HPD_INTERRUPT_ENABLE, false);
+	lt9611_enable_interrupts(lt9611, VID_CHG_INTERRUPT_ENABLE, false);
+	lt9611_enable_interrupts(lt9611, CEC_INTERRUPT_ENABLE, false);
+	lt9611_power_off(lt9611);
 	sysfs_remove_group(&dev->kobj, &lt9611_sysfs_attr_grp);
 
 	disable_irq(client->irq);
@@ -1564,7 +2645,14 @@ static int lt9611_remove(struct i2c_client *client)
 
 	if (lt9611->wq)
 		destroy_workqueue(lt9611->wq);
-
+	if (lt9611->cec_hw_support) {
+		if (lt9611->cec_wq)
+			destroy_workqueue(lt9611->cec_wq);
+		if (lt9611->cec_adapter)
+			cec_unregister_adapter(lt9611->cec_adapter);
+		if (lt9611->cec_notifier)
+			cec_notifier_put(lt9611->cec_notifier);
+	}
 	return 0;
 }
 
