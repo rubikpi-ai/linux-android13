@@ -474,6 +474,7 @@ struct sdhci_msm_host {
 	int sdiowakeup_irq;
 	bool is_sdiowakeup_enabled;
 	bool sdio_pending_processing;
+	struct regulator *vdda;
 };
 
 static struct sdhci_msm_host *sdhci_slot[2];
@@ -4296,6 +4297,10 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 	msm_host = sdhci_pltfm_priv(pltfm_host);
 	msm_host->mmc = host->mmc;
 	msm_host->pdev = pdev;
+	msm_host->vdda = devm_regulator_get(&pdev->dev, "vdda");
+	ret = regulator_enable(msm_host->vdda);
+	if (ret)
+		dev_err(&pdev->dev, "cannot enable vdda regulator\n");
 
 	ret = mmc_of_parse(host->mmc);
 	if (ret)

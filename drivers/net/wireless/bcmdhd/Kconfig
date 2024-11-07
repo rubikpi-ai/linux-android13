@@ -1,5 +1,24 @@
 #
-# Copyright (C) 2023, Broadcom.
+# Copyright (C) 2024 Synaptics Incorporated. All rights reserved.
+#
+# This software is licensed to you under the terms of the
+# GNU General Public License version 2 (the "GPL") with Broadcom special exception.
+#
+# INFORMATION CONTAINED IN THIS DOCUMENT IS PROVIDED "AS-IS," AND SYNAPTICS
+# EXPRESSLY DISCLAIMS ALL EXPRESS AND IMPLIED WARRANTIES, INCLUDING ANY
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE,
+# AND ANY WARRANTIES OF NON-INFRINGEMENT OF ANY INTELLECTUAL PROPERTY RIGHTS.
+# IN NO EVENT SHALL SYNAPTICS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+# SPECIAL, PUNITIVE, OR CONSEQUENTIAL DAMAGES ARISING OUT OF OR IN CONNECTION
+# WITH THE USE OF THE INFORMATION CONTAINED IN THIS DOCUMENT, HOWEVER CAUSED
+# AND BASED ON ANY THEORY OF LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+# NEGLIGENCE OR OTHER TORTIOUS ACTION, AND EVEN IF SYNAPTICS WAS ADVISED OF
+# THE POSSIBILITY OF SUCH DAMAGE. IF A TRIBUNAL OF COMPETENT JURISDICTION
+# DOES NOT PERMIT THE DISCLAIMER OF DIRECT DAMAGES OR ANY OTHER DAMAGES,
+# SYNAPTICS' TOTAL CUMULATIVE LIABILITY TO ANY PARTY SHALL NOT
+# EXCEED ONE HUNDRED U.S. DOLLARS
+#
+# Copyright (C) 2024, Broadcom.
 #
 #      Unless you and Broadcom execute a separate written software license
 # agreement governing use of this software, this software is licensed to you
@@ -19,6 +38,18 @@
 # <<Broadcom-WL-IPTag/Open:>>
 #
 
+config WLAN_VENDOR_BCMDHD
+	bool "BCMDHD devices"
+	default y
+	help
+	  If you have a wireless card belonging to this class, say Y.
+
+	  Note that the answer to this question doesn't directly affect the
+	  kernel: saying N will just cause the configurator to skip all the
+	  questions about these cards. If you say Y, you will be asked for
+	  your specific card in the following questions.
+
+if WLAN_VENDOR_BCMDHD
 config BCMDHD
 	tristate "Broadcom FullMAC wireless cards support"
 	default m
@@ -29,14 +60,14 @@ config BCMDHD
 config BCMDHD_FW_PATH
 	depends on BCMDHD
 	string "Firmware path"
-	default "/vendor/firmware/fw_syn43756b0_pcie.bin"
+	default "/system/etc/firmware/fw_bcmdhd.bin"
 	help
 	  Path to the firmware file.
 
 config BCMDHD_NVRAM_PATH
 	depends on BCMDHD
 	string "NVRAM path"
-	default "/vendor/firmware/nvram_ap6276p.txt"
+	default "/system/etc/firmware/nvram.txt"
 	help
 	  Path to the calibration file.
 
@@ -80,3 +111,4 @@ config BCMDHD_SDIO_IRQ
 	help
 	  Interrupt from SDIO DAT[1]
 endchoice
+endif # WLAN_VENDOR_BCMDHD
