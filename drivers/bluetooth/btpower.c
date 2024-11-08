@@ -626,17 +626,19 @@ regulator_fail:
 
 static int bluetooth_toggle_radio(void *data, bool blocked)
 {
-	int ret = 0;
-	int (*power_control)(int enable);
+	if (!blocked) {
+		if (bt_power_pdata->bt_gpio_sw_ctrl > 0) {
+			gpio_direction_output(bt_power_pdata->bt_gpio_sw_ctrl, 1);
+		}
+		msleep(200);
+	} else {
+		if (bt_power_pdata->bt_gpio_sw_ctrl > 0) {
+			gpio_direction_output(bt_power_pdata->bt_gpio_sw_ctrl, 0);
+		}
+		msleep(20);
+	}
 
-	power_control =
-		((struct bluetooth_power_platform_data *)data)->bt_power_setup;
-
-	if (previous != blocked)
-		ret = (*power_control)(!blocked);
-	if (!ret)
-		previous = blocked;
-	return ret;
+	return 0;
 }
 
 static const struct rfkill_ops bluetooth_power_rfkill_ops = {
