@@ -45,6 +45,8 @@ static const unsigned int supported_mclk_lrck_ratios[] = {
 	256, 384, 400, 512, 768, 1024
 };
 
+static int detect;
+
 struct es8316_priv {
 	struct mutex lock;
 	struct clk *mclk;
@@ -710,11 +712,13 @@ static irqreturn_t es8316_irq(int irq, void *data)
 
 	if (flags & 0x04) {
 		pr_err("3.5mm headphone find\n");
+		detect = 1;
 		snd_soc_jack_report(es8316->jack,
 					SND_JACK_HEADSET,
 					SND_JACK_HEADSET);
 	} else {
 		pr_err("3.5mm headphone not find\n");
+		detect = 0;
 		snd_soc_jack_report(es8316->jack, 0,
 					    SND_JACK_HEADSET);
 	}
@@ -880,6 +884,23 @@ static const struct regmap_config es8316_regmap = {
 	.cache_type = REGCACHE_RBTREE,
 };
 
+static ssize_t detect_info_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	return snprintf(buf, 4, "%d\n", detect);
+}
+
+static DEVICE_ATTR_RO(detect_info);
+
+static struct attribute *es8316_sysfs_attrs[] = {
+	&dev_attr_detect_info.attr,
+	NULL,
+};
+
+static struct attribute_group es8316_sysfs_attr_grp = {
+	.attrs = es8316_sysfs_attrs,
+};
+
 static int es8316_i2c_probe(struct i2c_client *i2c_client,
 			    const struct i2c_device_id *id)
 {
@@ -950,6 +971,9 @@ static int es8316_i2c_probe(struct i2c_client *i2c_client,
     }
     dev_dbg(&i2c_client->dev,"mic1-src %x",es8316->mic1_src);
 
+	ret = sysfs_create_group(&dev->kobj, &es8316_sysfs_attr_grp);
+	if (ret)
+		pr_err("%s: sysfs group creation failed %d\n", __func__, ret);
 
 	return devm_snd_soc_register_component(&i2c_client->dev,
 				      &soc_component_dev_es8316,
