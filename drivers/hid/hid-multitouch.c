@@ -1874,6 +1874,11 @@ static const struct hid_device_id mt_devices[] = {
 			I2C_VENDOR_ID_CIRQUE,
 			I2C_PRODUCT_ID_CIRQUE_121F) },
 
+	/* CTouch multitouch devices */
+	{ .driver_data = MT_CLS_NSMU,
+		MT_USB_DEVICE(USB_VENDOR_ID_USB2IIC_CTP_CONTROL,
+			USB_DEVICE_ID_USB2IIC_CTP_CONTROL) },
+
 	/* CJTouch panels */
 	{ .driver_data = MT_CLS_NSMU,
 		MT_USB_DEVICE(USB_VENDOR_ID_CJTOUCH,
