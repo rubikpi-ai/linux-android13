@@ -296,7 +296,6 @@ static int bcmsdh_sdmmc_suspend(struct device *pdev)
 		return err;
 	}
 #endif
-
 	smp_mb();
 
 	printf("%s Exit\n", __FUNCTION__);
@@ -405,7 +404,7 @@ static struct sdio_driver dummy_sdmmc_driver = {
 	.remove		= dummy_remove,
 	.name		= "dummy_sdmmc",
 	.id_table	= bcmsdh_sdmmc_ids,
-	};
+};
 
 int sdio_func_reg_notify(void* semaphore)
 {
