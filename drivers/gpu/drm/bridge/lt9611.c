@@ -100,14 +100,15 @@ struct lt9611 {
 	/* LT9611 CEC support */
 	struct cec_adapter *cec_adapter;
 	u8 cec_log_addr;
+	u8 cec_tx_data;
 	bool cec_en;
 	bool cec_support;
 	bool cec_hw_support;
 	bool cec_status;
 	struct cec_notifier *cec_notifier;
 	struct workqueue_struct *cec_wq;
-	struct work_struct cec_work;
-	struct delayed_work cec_transmit_timeout_work;
+	struct work_struct cec_recv_work;
+	struct work_struct cec_transmit_work;
 };
 
 static const struct regmap_config lt9611_regmap_config = {
@@ -184,18 +185,21 @@ static struct lt9611_video_cfg video_tab[] = {
 
 video_format_id video_format = VIDEO_1920x1080_60HZ;
 static bool hdmi_enable_output;
+static int cont_splash_en;
 static unsigned int g_pcr_m;
 static int lt9611_read_cec_msg(struct lt9611 *pdata, struct cec_msg *msg);
 static int lt9611_cec_adap_init(struct lt9611 *pdata);
 static void lt9611_cec_interrupt_handle(struct lt9611 *pdata);
-// static void lt9611_HDP_Interrupt_Handle(struct lt9611 *lt9611);
 static int lt9611_get_hpd_status(struct lt9611 *pdata);
 static void lt9611_LowPower_mode(struct lt9611 *lt9611, bool on);
 static void lt9611_on(struct lt9611 *lt9611, bool on);
 static void lt9611_ctl_hdmi_output(struct lt9611 *pdata,bool enable);
 static void lt9611_i2s_init(struct lt9611 *lt9611);
-static int lt9611_enable_interrupts(struct lt9611 *pdata, enum lt9611_int_type type, bool on);
+static void lt9611_enable_interrupts(struct lt9611 *pdata, enum lt9611_int_type type, bool on);
 static void lt9611_read_ext_edid(struct lt9611 *pdata);
+static void lt9611_cec_logical_reset(struct lt9611 *pdata);
+static void lt9611_clear_interrupts(struct lt9611 *pdata, enum lt9611_int_type type);
+static int lt9611_cec_enable(struct cec_adapter *adap, bool enable);
 
 static int l9611_write(struct regmap *map, unsigned int reg, unsigned int val)
 {
@@ -494,23 +498,14 @@ static irqreturn_t lt9611_irq_thread_handler(int irq, void *dev_id)
 	lt9611_read(pdata->regmap, 0x0d, &irq_flag1);
 	lt9611_read(pdata->regmap, 0x0e, &irq_flag2);
 	lt9611_read(pdata->regmap, 0x0f, &irq_flag3);
-	l9611_write(pdata->regmap, 0xff, 0x86);
-	lt9611_read(pdata->regmap, 0xd2, &cec_msg_status);
-	l9611_write(pdata->regmap, 0xfc, 0x7f);
-	l9611_write(pdata->regmap, 0xfc, 0x00);//cec irq clr
-	l9611_write(pdata->regmap, 0xff, 0x82);
-	l9611_write(pdata->regmap, 0x05, 0xff);//clear3
-	l9611_write(pdata->regmap, 0x05, 0x7f);//clear3
-	l9611_write(pdata->regmap, 0x07, 0xff); //clear3
-	l9611_write(pdata->regmap, 0x07, 0x3f); //clear3
 	mutex_unlock(&pdata->lock);
 	vid_changed = irq_flag0 & BIT(0);
 	cec_triggerred = irq_flag1 & BIT(7);
 	hpd_triggerred = irq_flag3 & (BIT(7)|BIT(6));
-	pdata->cec_status = cec_msg_status;
 	dev_err(pdata->dev, "flag0:0x%2x,flag1:0x%2x,flag2:0x%2x,flag3:0x%2x\n",
 		irq_flag0, irq_flag1, irq_flag2, irq_flag3);
 	if (hpd_triggerred) {
+		lt9611_clear_interrupts(pdata, HPD_INTERRUPT_ENABLE);
 		if (lt9611_get_hpd_status(pdata) != hpd_old_status) {
 			dev_dbg(pdata->dev,"Hpd changed\n");
 			queue_work(pdata->wq, &pdata->hpd_work);
@@ -521,11 +516,12 @@ static irqreturn_t lt9611_irq_thread_handler(int irq, void *dev_id)
 			} else if (pdata->hpd_status && pdata->cec_hw_support) {
 				cec_queue_pin_hpd_event(pdata->cec_adapter, true, 0);
 			}
-			lt9611_LowPower_mode(pdata, 0);
-			msleep(500);
 			if (pdata->hpd_status) {
+				lt9611_LowPower_mode(pdata, 0);
+				msleep(500);
 				queue_work(pdata->edid_wq, &pdata->edid_work);
 			} else {
+				lt9611_LowPower_mode(pdata, 1);
 				kfree(pdata->edid);
 				pdata->edid = NULL;
 				memset(pdata->edid_buf, 0, EDID_SEG_SIZE);
@@ -533,9 +529,13 @@ static irqreturn_t lt9611_irq_thread_handler(int irq, void *dev_id)
 		}
 	}
 	if (cec_triggerred && pdata->cec_hw_support) {
-		lt9611_cec_interrupt_handle(pdata);
+		l9611_write(pdata->regmap, 0xff, 0x86);
+		lt9611_read(pdata->regmap, 0xd2, &cec_msg_status);
+		pdata->cec_status = cec_msg_status;
+		lt9611_clear_interrupts(pdata, CEC_INTERRUPT_ENABLE);
 		if (pdata->cec_status) {
-			queue_work(pdata->cec_wq, &pdata->cec_work);
+			queue_work(pdata->cec_wq, &pdata->cec_transmit_work);
+			queue_work(pdata->cec_wq, &pdata->cec_recv_work);
 		}
 	}
 	return IRQ_HANDLED;
@@ -841,6 +841,14 @@ static int lt9611_read_edid(struct lt9611 *lt9611)
 			goto end;
 		}
 	}
+	lt9611_read_ext_edid(lt9611);
+	dev_err(lt9611->dev, "read edid succeeded, checksum = 0x%x\n",
+		lt9611->edid_buf[255]);
+
+end:
+	l9611_write(lt9611->regmap, 0x03, 0xc2);
+	l9611_write(lt9611->regmap, 0x07, 0x1f);
+	mutex_unlock(&lt9611->lock);
 	lt9611->cec_support = true;
 	lt9611->edid_with_ext_blk = true;
 	lt9611->hdmi_mode = true;
@@ -850,14 +858,6 @@ static int lt9611_read_edid(struct lt9611 *lt9611)
 		lt9611->edid_with_ext_blk = false;
 		lt9611->hdmi_mode = false;
 	}
-	lt9611_read_ext_edid(lt9611);
-	dev_err(lt9611->dev, "read edid succeeded, checksum = 0x%x\n",
-		lt9611->edid_buf[255]);
-
-end:
-	l9611_write(lt9611->regmap, 0x03, 0xc2);
-	l9611_write(lt9611->regmap, 0x07, 0x1f);
-	mutex_unlock(&lt9611->lock);
 	return ret;
 }
 
@@ -875,17 +875,17 @@ static int lt9611_get_edid_block(void *data, u8 *buf, unsigned int block,
 	memcpy(buf, pdata->edid_buf + block * 128, len);
 	return 0;
 }
-
+#define LT9611_DEBUG_EDID
 void lt9611_helper_read_edid(struct lt9611 *pdata)
 {
 	struct cec_notifier *notify = pdata->cec_notifier;
-#ifdef LT9611_DEBUG
+#ifdef LT9611_DEBUG_EDID
 	int num = 0;
 #endif
 	lt9611_read_edid(pdata);
 	pdata->edid = drm_do_get_edid(&pdata->connector,
 			lt9611_get_edid_block, pdata);
-#ifdef LT9611_DEBUG
+#ifdef LT9611_DEBUG_EDID
 	for (num = 0; num < 2; num++) {
 		print_hex_dump(KERN_WARNING,
 			"" , DUMP_PREFIX_NONE, 16, 1,
@@ -895,6 +895,8 @@ void lt9611_helper_read_edid(struct lt9611 *pdata)
 	pr_err("pdata->edid=[%d]\n", (pdata->edid == NULL));
 #endif
 	// Get new CEC physical address after EDID changed.
+
+	pr_info("hdmi_mode = %d\n", pdata->hdmi_mode);
 	if (pdata->cec_support && pdata->cec_hw_support)
 		cec_notifier_set_phys_addr_from_edid(notify, pdata->edid);
 }
@@ -1124,6 +1126,13 @@ static int lt9611_bridge_attach(struct drm_bridge *bridge)
 
 	drm_connector_helper_add(&lt9611->connector,
 				 &lt9611_bridge_connector_helper_funcs);
+
+	ret = drm_connector_register(&lt9611->connector);
+	if (ret) {
+		DRM_ERROR("Failed to register connector: %d\n", ret);
+		return ret;
+	}
+
 	drm_connector_attach_encoder(&lt9611->connector, bridge->encoder);
 
 	if (!bridge->encoder) {
@@ -1516,27 +1525,20 @@ static int lt9611_get_hpd_status(struct lt9611 *pdata)
 
 static void lt9611_cec_interrupt_handle(struct lt9611 *pdata)
 {
-	u8 cec_msg_status = 0;
-	if (pdata->cec_hw_support) {
-		cec_msg_status = pdata->cec_status;
-		if (cec_msg_status & BIT(0)) {
+	if (pdata->cec_hw_support && pdata->cec_status) {
+		if ((pdata->cec_tx_data == 0x44) || (pdata->cec_tx_data == 0x88) || (pdata->cec_tx_data == 0xbb)) {
+			pdata->cec_tx_data = 0x00;
+			cec_transmit_attempt_done(pdata->cec_adapter, CEC_TX_STATUS_NACK);
+			return;
+		}
+		if (pdata->cec_status & BIT(0)) {
 			cec_transmit_attempt_done(pdata->cec_adapter, CEC_TX_STATUS_OK);
 			dev_dbg(pdata->dev, "CEC_TX_STATUS_OK\n");
-		} else if (cec_msg_status & BIT(2)) {
+		} else if (pdata->cec_status & BIT(2)) {
 			cec_transmit_attempt_done(pdata->cec_adapter,
 						CEC_TX_STATUS_NACK);
 			dev_dbg(pdata->dev, "CEC_TX_STATUS_NACK\n");
 		}
-		if (pdata->hpd_status)
-			cec_queue_pin_hpd_event(pdata->cec_adapter, true, 0);
-		else {
-			cec_notifier_phys_addr_invalidate(pdata->cec_notifier);
-			cec_queue_pin_hpd_event(pdata->cec_adapter, false, 0);
-		}
-		// If cec interrupted and cec ready,
-		// then call cec workqueue to process cec message.
-		if (pdata->cec_status)
-			queue_work(pdata->cec_wq, &pdata->cec_work);
 	} else {
 		dev_info(pdata->dev, "HDMI CEC not support yet, ignore\n");
 	}
@@ -1945,7 +1947,14 @@ static int lt9611_cec_enable(struct cec_adapter *adap, bool enable)
 
 	pdata->cec_en = enable;
 
-	if (!enable)
+	if (enable) {
+		l9611_write(pdata->regmap, 0xff, 0x80);
+		l9611_write(pdata->regmap, 0x0d, 0xff);
+		l9611_write(pdata->regmap, 0x15, 0xf1);
+		l9611_write(pdata->regmap, 0x15, 0xf9);
+		l9611_write(pdata->regmap, 0xff, 0x86);
+		l9611_write(pdata->regmap, 0xfe, 0xa5);
+	} else
 		lt9611_cec_logical_reset(pdata);
 
 	return 0;
@@ -2066,7 +2075,7 @@ static int lt9611_cec_transmit(struct cec_adapter *adap, u8 attempts,
     l9611_write(pdata->regmap, 0xf5, 0x00); //unlock rx data buff
 	l9611_write(pdata->regmap, 0xf9, 0x02);
 	mutex_unlock(&pdata->lock);
-
+	pdata->cec_tx_data = msg->msg[0];
 	/* To check what message sent from Android HAL. */
 	for (i = 0; i < len; i++)
 		pr_alert("transmitting msg[%d] = %x\n", i, msg->msg[i]);
@@ -2129,68 +2138,57 @@ static int lt9611_cec_adap_init(struct lt9611 *pdata)
 
 int lt9611_read_cec_msg(struct lt9611 *pdata, struct cec_msg *msg)
 {
-	unsigned int cec_len, i;
+	unsigned int cec_len, i, cec_recv_msg;
 	int ret = 0;
-	struct i2c_client *client = pdata->client;
-	struct i2c_msg i2c_msg[CEC_MAX_MSG_SIZE * 2];
 
 	mutex_lock(&pdata->lock);
 	l9611_write(pdata->regmap, 0xff, 0x86);
 	l9611_write(pdata->regmap, 0xf5, 0x01); // Lock rx data buff
 	lt9611_read(pdata->regmap, 0xd3, &cec_len);
-	if (cec_len > CEC_MAX_MSG_SIZE) {
-		pr_err("ERROR: CEC message length = %u, will limit to %d\n",
-				cec_len, CEC_MAX_MSG_SIZE);
-		cec_len = CEC_MAX_MSG_SIZE;
-	}
-	if (cec_len == 0) {
-		pr_err("ERROR: CEC message length = %u, skip read CEC message.\n",
-				cec_len);
-		ret = -EINVAL;
-		goto end;
-	}
-	msg->len = cec_len;
-
-	for (i = 0; i < msg->len; i++) {
-		pdata->i2c_wbuf[i] = 0xd4 + i;
-		i2c_msg[i * 2].addr = client->addr;
-		i2c_msg[i * 2].flags = 0;
-		i2c_msg[i * 2].len = 1;
-		i2c_msg[i * 2].buf = &(pdata->i2c_wbuf[i]);
-		i2c_msg[i * 2 + 1].addr = client->addr;
-		i2c_msg[i * 2 + 1].flags = I2C_M_RD;
-		i2c_msg[i * 2 + 1].len = 1;
-		i2c_msg[i * 2 + 1].buf = &(msg->msg[i]);
+	msg->len = (cec_len > CEC_MAX_MSG_SIZE) ? CEC_MAX_MSG_SIZE : cec_len;
+	l9611_write(pdata->regmap, 0xff, 0x86);
+	for (i = 0; i < cec_len; i++) {
+		lt9611_read(pdata->regmap, 0xd4 + i, &cec_recv_msg);
+		msg->msg[i] = cec_recv_msg;
 	}
 
-	if (i2c_transfer(client->adapter, i2c_msg, msg->len*2) != msg->len*2) {
-		pr_err("i2c read failed\n");
-		ret = -EIO;
-		goto end;
-	}
-end:
+	l9611_write(pdata->regmap, 0xf5, 0x00); // Unlock rx data buff
 	mutex_unlock(&pdata->lock);
 
-	/* To check what message received from HDMI Sink */
-	for (i = 0; i < msg->len; i++)
-		pr_alert("received msg[%d] = %x", i, msg->msg[i]);
+	if (cec_len == 0) {
+		ret = -EINVAL;
+		pr_err("ERROR: CEC message length = %u, skip read CEC message.\n", cec_len);
+	} else {
+		/* To check what message received from HDMI Sink */
+		for (i = 0; i < msg->len; i++)
+			dev_err(pdata->dev, "received msg[%d] = %x", i, msg->msg[i]);
+	}
+
 	return ret;
 }
 
-void lt9611_cec_work(struct work_struct *work)
+void lt9611_cec_recv_work(struct work_struct *work)
 {
 	struct cec_msg cec_msg = {};
-	struct lt9611 *pdata = container_of(work, struct lt9611, cec_work);
+	struct lt9611 *pdata = container_of(work, struct lt9611, cec_recv_work);
 
 	if (!pdata->cec_status) {
 		pr_info("CEC message is receiving.\n");
 		return;
 	}
+	//handle rx
 	if (lt9611_read_cec_msg(pdata, &cec_msg) == 0)
 		cec_received_msg(pdata->cec_adapter, &cec_msg);
 }
 
-static int lt9611_enable_interrupts(struct lt9611 *pdata, enum lt9611_int_type type, bool on)
+void lt9611_cec_transmit_work(struct work_struct *work)
+{
+	struct lt9611 *pdata = container_of(work, struct lt9611, cec_transmit_work);
+	//handle tx
+	lt9611_cec_interrupt_handle(pdata);
+}
+
+static void lt9611_enable_interrupts(struct lt9611 *pdata, enum lt9611_int_type type, bool on)
 {
 	switch (type) {
 		case HPD_INTERRUPT_ENABLE:
@@ -2241,7 +2239,34 @@ static int lt9611_enable_interrupts(struct lt9611 *pdata, enum lt9611_int_type t
 			}
 			break;
 	}
-	return 0;
+}
+
+static void lt9611_clear_interrupts(struct lt9611 *pdata, enum lt9611_int_type type)
+{
+	mutex_lock(&pdata->lock);
+	switch (type) {
+		case HPD_INTERRUPT_ENABLE:
+			l9611_write(pdata->regmap, 0xff, 0x82);
+			l9611_write(pdata->regmap, 0x07, 0xff); //clear3
+			l9611_write(pdata->regmap, 0x07, 0x3f); //clear3
+			break;
+		case VID_CHG_INTERRUPT_ENABLE:
+			l9611_write(pdata->regmap, 0xff,0x82);
+			l9611_write(pdata->regmap, 0x9e,0xff); //clear vid chk irq
+			l9611_write(pdata->regmap, 0x9e,0xf7);
+			l9611_write(pdata->regmap, 0x04,0xff); //clear0 irq
+			l9611_write(pdata->regmap, 0x04,0xfe);
+			break;
+		case CEC_INTERRUPT_ENABLE:
+			l9611_write(pdata->regmap, 0xff, 0x86);
+			l9611_write(pdata->regmap, 0xfc, 0x7f);
+			l9611_write(pdata->regmap, 0xfc, 0x00);//cec irq clr
+			l9611_write(pdata->regmap, 0xff, 0x82);
+			l9611_write(pdata->regmap, 0x05, 0xff);//clear3
+			l9611_write(pdata->regmap, 0x05, 0x7f);//clear3
+			break;
+	}
+	mutex_unlock(&pdata->lock);
 }
 
 static int lt9611_probe(struct i2c_client *client,
@@ -2259,7 +2284,7 @@ static int lt9611_probe(struct i2c_client *client,
 	lt9611 = devm_kzalloc(dev, sizeof(*lt9611), GFP_KERNEL);
 	if (!lt9611)
 		return -ENOMEM;
-
+	mutex_init(&lt9611->lock);
 	lt9611->dev = &client->dev;
 	lt9611->client = client;
 	hdmi_enable_output = true;
@@ -2289,13 +2314,14 @@ static int lt9611_probe(struct i2c_client *client,
 	if (ret)
 		return ret;
 
-	lt9611_reset(lt9611);
-	mutex_init(&lt9611->lock);
-	ret = lt9611_read_device_rev(lt9611);
+	ret = devm_request_threaded_irq(dev, client->irq, NULL,
+					lt9611_irq_thread_handler,
+					IRQF_TRIGGER_FALLING | IRQF_ONESHOT, "lt9611", lt9611);
 	if (ret) {
-		dev_err(dev, "failed to read chip rev\n");
+		dev_err(dev, "failed to request irq\n");
 		goto err_disable_regulators;
 	}
+
 	if (lt9611->cec_hw_support) {
 		// AmTran LT9611 CEC support,
 		ret = lt9611_cec_adap_init(lt9611);
@@ -2305,14 +2331,16 @@ static int lt9611_probe(struct i2c_client *client,
 			pr_err("LT9611 CEC initialize failed.\n");
 		} else {
 			pr_info("LT9611 CEC initialize success.\n");
+			lt9611->cec_wq = create_singlethread_workqueue("lt9611_cec_workqueue");
+			if (!lt9611->cec_wq) {
+				pr_err("Error creating lt9611 cec workqueue\n");
+				lt9611->cec_hw_support = false;
+			} else {
+				INIT_WORK(&lt9611->cec_recv_work, lt9611_cec_recv_work);
+				INIT_WORK(&lt9611->cec_transmit_work, lt9611_cec_transmit_work);
+				lt9611_cec_enable(lt9611->cec_adapter, true);
+			}
 		}
-	}
-	ret = devm_request_threaded_irq(dev, client->irq, NULL,
-					lt9611_irq_thread_handler,
-					IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT, "lt9611", lt9611);
-	if (ret) {
-		dev_err(dev, "failed to request irq\n");
-		goto err_disable_regulators;
 	}
 
 	i2c_set_clientdata(client, lt9611);
@@ -2336,19 +2364,40 @@ static int lt9611_probe(struct i2c_client *client,
 		pr_err("Error creating lt9611 wq\n");
 		//goto err_i2c_prog;
 	}
-	if (lt9611->cec_hw_support) {
-		lt9611->cec_wq = create_singlethread_workqueue("lt9611_cec_workqueue");
-		if (!lt9611->cec_wq) {
-			pr_err("Error creating lt9611 cec workqueue\n");
-		}
-		INIT_WORK(&lt9611->cec_work, lt9611_cec_work);
+	if (!cont_splash_en)
+		lt9611_reset(lt9611);
+	ret = lt9611_read_device_rev(lt9611);
+	if (ret) {
+		dev_err(dev, "failed to read chip rev\n");
+		goto err_disable_regulators;
 	}
+
 	lt9611_power_on(lt9611);
 	ret = sysfs_create_group(&dev->kobj, &lt9611_sysfs_attr_grp);
 	if (ret)
 		pr_err("%s: sysfs group creation failed %d\n", __func__, ret);
 
-	msleep(2000);
+	if (lt9611_get_hpd_status(lt9611)) {
+		dev_dbg(lt9611->dev,"Hpd changed\n");
+		queue_work(lt9611->wq, &lt9611->hpd_work);
+		if (!lt9611->hpd_status && lt9611->cec_hw_support) {
+			/* Unconfigure existing cec physical address */
+			cec_notifier_phys_addr_invalidate(lt9611->cec_notifier);
+			cec_queue_pin_hpd_event(lt9611->cec_adapter, false, 0);
+		} else if (lt9611->hpd_status && lt9611->cec_hw_support) {
+			cec_queue_pin_hpd_event(lt9611->cec_adapter, true, 0);
+		}
+		if (lt9611->hpd_status) {
+			lt9611_LowPower_mode(lt9611, 0);
+			msleep(500);
+			queue_work(lt9611->edid_wq, &lt9611->edid_work);
+		} else {
+			lt9611_LowPower_mode(lt9611, 1);
+			kfree(lt9611->edid);
+			lt9611->edid = NULL;
+			memset(lt9611->edid_buf, 0, EDID_SEG_SIZE);
+		}
+	}
 
 	return 0;
 
@@ -2416,5 +2465,7 @@ static struct i2c_driver lt9611_driver = {
 	.id_table = lt9611_id,
 };
 module_i2c_driver(lt9611_driver);
-
+module_param(cont_splash_en, int, 0600);
+MODULE_PARM_DESC(cont_splash_en,
+			"lt9611.cont_splash_en=1 or 0; where 1 represent enabled and 0 for disabled");
 MODULE_LICENSE("GPL v2");
