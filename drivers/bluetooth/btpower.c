@@ -188,6 +188,7 @@ static const struct of_device_id bt_power_match_table[] = {
 	{	.compatible = "qcom,qca6390", .data = &bt_vreg_info_qca6390},
 	{	.compatible = "qcom,qca6490", .data = &bt_vreg_info_qca6490},
 	{	.compatible = "qcom,wcn6750-bt", .data = &bt_vreg_info_wcn6750},
+	{	.compatible = "ampak,ap6256"},
 	{	.compatible = "qcom,qca-auto-converged", .data = &bt_vreg_info_qca_auto},
 	{},
 };
@@ -702,52 +703,52 @@ static void bluetooth_power_rfkill_remove(struct platform_device *pdev)
 }
 
 #define MAX_PROP_SIZE 32
-static int bt_dt_parse_vreg_info(struct device *dev,
-		struct bt_power_vreg_data *vreg_data)
-{
-	int len, ret = 0;
-	const __be32 *prop;
-	char prop_name[MAX_PROP_SIZE];
-	struct bt_power_vreg_data *vreg = vreg_data;
-	struct device_node *np = dev->of_node;
-	const char *vreg_name = vreg_data->name;
+// static int bt_dt_parse_vreg_info(struct device *dev,
+// 		struct bt_power_vreg_data *vreg_data)
+// {
+// 	int len, ret = 0;
+// 	const __be32 *prop;
+// 	char prop_name[MAX_PROP_SIZE];
+// 	struct bt_power_vreg_data *vreg = vreg_data;
+// 	struct device_node *np = dev->of_node;
+// 	const char *vreg_name = vreg_data->name;
 
-	pr_debug("%s: vreg dev tree parse for %s\n", __func__, vreg_name);
+// 	pr_debug("%s: vreg dev tree parse for %s\n", __func__, vreg_name);
 
-	snprintf(prop_name, sizeof(prop_name), "%s-supply", vreg_name);
-	if (of_parse_phandle(np, prop_name, 0)) {
-		vreg->reg = regulator_get(dev, vreg_name);
-		if (IS_ERR(vreg->reg)) {
-			ret = PTR_ERR(vreg->reg);
-			vreg->reg = NULL;
-			pr_warn("%s: failed to get: %s error:%d\n", __func__,
-				vreg_name, ret);
-			return ret;
-		}
+// 	snprintf(prop_name, sizeof(prop_name), "%s-supply", vreg_name);
+// 	if (of_parse_phandle(np, prop_name, 0)) {
+// 		vreg->reg = regulator_get(dev, vreg_name);
+// 		if (IS_ERR(vreg->reg)) {
+// 			ret = PTR_ERR(vreg->reg);
+// 			vreg->reg = NULL;
+// 			pr_warn("%s: failed to get: %s error:%d\n", __func__,
+// 				vreg_name, ret);
+// 			return ret;
+// 		}
 
-		snprintf(prop_name, sizeof(prop_name), "%s-config", vreg->name);
-		prop = of_get_property(dev->of_node, prop_name, &len);
-		if (!prop || len != (4 * sizeof(__be32))) {
-			pr_debug("%s: Property %s %s, use default\n",
-				__func__, prop_name,
-				prop ? "invalid format" : "doesn't exist");
-		} else {
-			vreg->min_vol = be32_to_cpup(&prop[0]);
-			vreg->max_vol = be32_to_cpup(&prop[1]);
-			vreg->load_curr = be32_to_cpup(&prop[2]);
-			vreg->is_retention_supp = be32_to_cpup(&prop[3]);
-		}
+// 		snprintf(prop_name, sizeof(prop_name), "%s-config", vreg->name);
+// 		prop = of_get_property(dev->of_node, prop_name, &len);
+// 		if (!prop || len != (4 * sizeof(__be32))) {
+// 			pr_debug("%s: Property %s %s, use default\n",
+// 				__func__, prop_name,
+// 				prop ? "invalid format" : "doesn't exist");
+// 		} else {
+// 			vreg->min_vol = be32_to_cpup(&prop[0]);
+// 			vreg->max_vol = be32_to_cpup(&prop[1]);
+// 			vreg->load_curr = be32_to_cpup(&prop[2]);
+// 			vreg->is_retention_supp = be32_to_cpup(&prop[3]);
+// 		}
 
-		pr_debug("%s: Got regulator: %s, min_vol: %u, max_vol: %u, load_curr: %u,is_retention_supp: %u\n",
-			__func__, vreg->name, vreg->min_vol, vreg->max_vol,
-			vreg->load_curr, vreg->is_retention_supp);
-	} else {
-		pr_info("%s: %s is not provided in device tree\n", __func__,
-			vreg_name);
-	}
+// 		pr_debug("%s: Got regulator: %s, min_vol: %u, max_vol: %u, load_curr: %u,is_retention_supp: %u\n",
+// 			__func__, vreg->name, vreg->min_vol, vreg->max_vol,
+// 			vreg->load_curr, vreg->is_retention_supp);
+// 	} else {
+// 		pr_info("%s: %s is not provided in device tree\n", __func__,
+// 			vreg_name);
+// 	}
 
-	return ret;
-}
+// 	return ret;
+// }
 
 static int bt_dt_parse_clk_info(struct device *dev,
 		struct bt_power_clk_data **clk_data)
@@ -796,30 +797,30 @@ err:
 	return ret;
 }
 
-static int bt_power_vreg_get(struct platform_device *pdev)
-{
-	int num_vregs, i = 0, ret = 0;
-	const struct bt_power *data;
+// static int bt_power_vreg_get(struct platform_device *pdev)
+// {
+// 	int num_vregs, i = 0, ret = 0;
+// 	const struct bt_power *data;
 
-	data = of_device_get_match_data(&pdev->dev);
-	if (!data) {
-		pr_err("%s: failed to get dev node\n", __func__);
-		return -EINVAL;
-	}
+// 	data = of_device_get_match_data(&pdev->dev);
+// 	if (!data) {
+// 		pr_err("%s: failed to get dev node\n", __func__);
+// 		return -EINVAL;
+// 	}
 
-	memcpy(&bt_power_pdata->compatible, &data->compatible, MAX_PROP_SIZE);
-	bt_power_pdata->vreg_info = data->vregs;
-	num_vregs = bt_power_pdata->num_vregs = data->num_vregs;
-	for (; i < num_vregs; i++) {
-		ret = bt_dt_parse_vreg_info(&(pdev->dev),
-					    &bt_power_pdata->vreg_info[i]);
-		/* No point to go further if failed to get regulator handler */
-		if (ret)
-			break;
-	}
+// 	memcpy(&bt_power_pdata->compatible, &data->compatible, MAX_PROP_SIZE);
+// 	bt_power_pdata->vreg_info = data->vregs;
+// 	num_vregs = bt_power_pdata->num_vregs = data->num_vregs;
+// 	for (; i < num_vregs; i++) {
+// 		ret = bt_dt_parse_vreg_info(&(pdev->dev),
+// 					    &bt_power_pdata->vreg_info[i]);
+// 		/* No point to go further if failed to get regulator handler */
+// 		if (ret)
+// 			break;
+// 	}
 
-	return ret;
-}
+// 	return ret;
+// }
 
 static int bt_power_vreg_set(enum bt_power_modes mode)
 {
@@ -909,9 +910,9 @@ static int bt_power_populate_dt_pinfo(struct platform_device *pdev)
 		return -ENOMEM;
 
 	if (pdev->dev.of_node) {
-		rc = bt_power_vreg_get(pdev);
-		if (rc)
-			return rc;
+		// rc = bt_power_vreg_get(pdev);
+		// if (rc)
+		// 	return rc;
 
 		bt_power_pdata->bt_gpio_sys_rst =
 			of_get_named_gpio(pdev->dev.of_node,
