@@ -356,6 +356,7 @@ static int xhci_setup_msi(struct xhci_hcd *xhci)
 static int xhci_setup_msix(struct xhci_hcd *xhci)
 {
 	int i, ret = 0;
+	static u8 cnt = 6;
 	struct usb_hcd *hcd = xhci_to_hcd(xhci);
 	struct pci_dev *pdev = to_pci_dev(hcd->self.controller);
 
@@ -378,8 +379,11 @@ static int xhci_setup_msix(struct xhci_hcd *xhci)
 	}
 
 	for (i = 0; i < xhci->msix_count; i++) {
-		ret = request_irq(pci_irq_vector(pdev, i), xhci_msi_irq, 0,
+		ret = request_irq(pci_irq_vector(pdev, i), xhci_msi_irq, IRQF_NOBALANCING|IRQF_SHARED,
 				"xhci_hcd", xhci_to_hcd(xhci));
+		pr_info("xhci_hcd: msi enabled. irq: %d\n", pci_irq_vector(pdev, i));
+		irq_force_affinity(pci_irq_vector(pdev, i), cpumask_of(cnt));
+		pr_info("xhci_hcd: set affinity to cpu: %d\n", cnt);
 		if (ret)
 			goto disable_msix;
 	}
