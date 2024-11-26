@@ -789,6 +789,15 @@ config QTI_PMIC_GLINK
 	  charging and gauging.
 	  This enables clients to read and write battery charging parameters.
 
+config QTI_CHARGER_ULOG_GLINK
+       tristate "Enable support for QTI charger ulog glink driver"
+       depends on QTI_PMIC_GLINK && DEBUG_FS
+       help
+         Qualcomm Technologies, Inc. charger ulog glink driver helps to
+         obtain ulogs from battery charging and gauging stack over PMIC
+         Glink from the charger firmware running on a remote subsystem
+         (e.g. DSP).
+
 config QTI_PMIC_GLINK_CLIENT_DEBUG
 	depends on QTI_PMIC_GLINK && DEBUG_FS
 	bool "Enable debugfs features in PMIC GLINK client drivers"
