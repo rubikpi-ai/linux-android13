@@ -752,16 +752,17 @@ static int es8316_mute(struct snd_soc_dai *dai, int mute, int direction)
 	struct snd_soc_component *component = dai->component;
 	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
 	es8316->muted = mute;
-	if (mute) {
-		es8316_enable_spk(es8316, false);
-		msleep(100);
-		snd_soc_component_write(component, ES8316_DAC_SET1_REG30, 0x20);
-	} else if (direction == SNDRV_PCM_STREAM_PLAYBACK) {
-		snd_soc_component_write(component, ES8316_DAC_SET1_REG30, 0x00);
-		msleep(130);
-		if (!es8316->hp_inserted)
-			es8316_enable_spk(es8316, true);
+
+	pr_info("%s: mute(%d) direction(%d)\n", __func__, mute, direction);
+
+	if (direction == SNDRV_PCM_STREAM_PLAYBACK) {
+		if (mute) {
+			snd_soc_component_write(component, ES8316_DAC_SET1_REG30, 0x20);
+		} else {
+			snd_soc_component_write(component, ES8316_DAC_SET1_REG30, 0x00);
+		}
 	}
+
 	return 0;
 }
 
@@ -769,7 +770,7 @@ static int es8316_set_bias_level(struct snd_soc_component *component,
 				 enum snd_soc_bias_level level)
 {
 	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
-//	int ret;
+
 	switch (level) {
 	case SND_SOC_BIAS_ON:
 		break;
