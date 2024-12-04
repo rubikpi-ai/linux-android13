@@ -58,8 +58,8 @@ static const struct reg_default es8316_reg_defaults[] = {
 	{0x24, 0x01}, {0x25, 0x08}, {0x26, 0x10}, {0x27, 0xc0},
 	{0x28, 0x00}, {0x29, 0x1c}, {0x2a, 0x00}, {0x2b, 0xb0},
 	{0x2c, 0x32}, {0x2d, 0x03}, {0x2e, 0x00}, {0x2f, 0x11},
-	{0x30, 0x10}, {0x31, 0x00}, {0x32, 0x00}, {0x33, 0xc0},
-	{0x34, 0xc0}, {0x35, 0x1f}, {0x36, 0xf7}, {0x37, 0xfd},
+	{0x30, 0x10}, {0x31, 0x00}, {0x32, 0x00}, {0x33, 0x00},
+	{0x34, 0x00}, {0x35, 0x1f}, {0x36, 0xf7}, {0x37, 0xfd},
 	{0x38, 0xff}, {0x39, 0x1f}, {0x3a, 0xf7}, {0x3b, 0xfd},
 	{0x3c, 0xff}, {0x3d, 0x1f}, {0x3e, 0xf7}, {0x3f, 0xfd},
 	{0x40, 0xff}, {0x41, 0x1f}, {0x42, 0xf7}, {0x43, 0xfd},
@@ -126,7 +126,7 @@ static void pcm_pop_work_events(struct work_struct *work)
 			snd_soc_component_write(component, ES8316_CPHP_PDN2_REG1A, 0x10);		
 			snd_soc_component_write(component, ES8316_CPHP_LDOCTL_REG1B, 0x30);
 			snd_soc_component_write(component, ES8316_CPHP_PDN1_REG19, 0x03);
-			snd_soc_component_write(component, ES8316_CPHP_ICAL_VOL_REG18, 0x00);
+			snd_soc_component_write(component, ES8316_CPHP_ICAL_VOL_REG18, 0x11);
 			snd_soc_component_write(component, ES8316_ADC_PDN_LINSEL_REG22, 0x30);
 			msleep(5);
 			snd_soc_component_write(component, ES8316_RESET_REG00, 0xC0);	
@@ -872,7 +872,7 @@ static int es8316_init_regs(struct snd_soc_component *component)
 	snd_soc_component_write(component, ES8316_CPHP_PDN2_REG1A, 0x10);
 	snd_soc_component_write(component, ES8316_CPHP_LDOCTL_REG1B, 0x30);
 	snd_soc_component_write(component, ES8316_CPHP_PDN1_REG19, 0x02);
-	snd_soc_component_write(component, ES8316_CPHP_ICAL_VOL_REG18, 0x00);
+	snd_soc_component_write(component, ES8316_CPHP_ICAL_VOL_REG18, 0x11);
 	snd_soc_component_write(component, ES8316_GPIO_SEL_REG4D, 0x00);
 	snd_soc_component_write(component, ES8316_GPIO_DEBUNCE_INT_REG4E, 0x02);
 	snd_soc_component_write(component, ES8316_TESTMODE_REG50, 0xA0);
@@ -1000,6 +1000,15 @@ static struct snd_soc_jack_pin es8316_headset_pins[] = {
 		.mask = SND_JACK_HEADSET,
 	},
 };
+
+void es8316_power_off()
+{
+	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(es8316_component);
+
+	pr_info("%s: power off\n", __func__);
+	gpio_set_value(es8316->power_en_gpio, 0);
+}
+EXPORT_SYMBOL(es8316_power_off);
 
 static int es8316_probe(struct snd_soc_component *component)
 {
