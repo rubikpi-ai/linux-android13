@@ -411,6 +411,7 @@ static int qpnp_tri_led_register(struct qpnp_tri_led_chip *chip)
 		led->cdev.blink_set = qpnp_tri_led_set_blink;
 		led->cdev.default_trigger = led->default_trigger;
 		led->cdev.blink_brightness = led->cdev.brightness = led->default_brightness;
+		led->cdev.brightness = LED_OFF;
 
 		rc = devm_led_classdev_register(chip->dev, &led->cdev);
 		if (rc < 0) {
@@ -634,6 +635,94 @@ static int qpnp_tri_led_remove(struct platform_device *pdev)
 	return 0;
 }
 
+static void qpnp_tri_led_shutdown(struct platform_device *pdev)
+{
+	struct qpnp_tri_led_chip *chip = dev_get_drvdata(&pdev->dev);
+	int i;
+
+	for (i = 0; i < chip->num_leds; i++) {
+		struct qpnp_led_dev *led = &chip->leds[i];
+		if (led && led->led_setting.brightness > 0)
+			qpnp_tri_led_set_brightness(&led->cdev, 0);
+	}
+
+	mutex_destroy(&chip->bus_lock);
+	for (i = 0; i < chip->num_leds; i++) {
+		sysfs_remove_files(&chip->leds[i].cdev.dev->kobj, breath_attrs);
+		mutex_destroy(&chip->leds[i].lock);
+	}
+	dev_set_drvdata(chip->dev, NULL);
+}
+
+static int qpnp_tri_led_suspend(struct device *dev)
+{
+	struct qpnp_tri_led_chip *chip = dev_get_drvdata(dev);
+	struct qpnp_led_dev led;
+	int i, rc;
+
+	for (i = 0; i < chip->num_leds; i++) {
+		if (chip->leds[i].led_setting.brightness > 0) {
+			memcpy(&led, &chip->leds[i], sizeof(struct qpnp_led_dev));
+			led.pwm_setting.duty_ns = 0;
+			led.pwm_setting.period_ns = led.pwm_setting.pre_period_ns;
+
+			rc = __tri_led_set(&led);
+			if (rc < 0) {
+				dev_err(led.chip->dev, "__tri_led_set %s failed, rc=%d\n",
+						led.cdev.name, rc);
+				return rc;
+			}
+		}
+	}
+
+	return 0;
+}
+
+static int qpnp_tri_led_resume(struct device *dev)
+{
+	struct qpnp_tri_led_chip *chip = dev_get_drvdata(dev);
+	struct qpnp_led_dev led;
+	u64 on_ms, off_ms, period_ns, duty_ns;
+	int i, rc;
+
+	for (i = 0; i < chip->num_leds; i++) {
+		if (chip->leds[i].led_setting.brightness > 0) {
+			memcpy(&led, &chip->leds[i], sizeof(struct qpnp_led_dev));
+			if (led.led_setting.blink) {
+				on_ms = led.led_setting.on_ms;
+				off_ms = led.led_setting.off_ms;
+
+				duty_ns = on_ms * NSEC_PER_MSEC;
+				period_ns = (on_ms + off_ms) * NSEC_PER_MSEC;
+			} else {
+				/* Use initial period if no blinking is required */
+				period_ns = led.pwm_setting.pre_period_ns;
+
+				duty_ns = period_ns * led.led_setting.brightness;
+				do_div(duty_ns, LED_FULL);
+			}
+			if (period_ns < duty_ns && duty_ns != 0)
+				period_ns = duty_ns + 1;
+
+			led.pwm_setting.duty_ns = duty_ns;
+			led.pwm_setting.period_ns = period_ns;
+
+			rc = __tri_led_set(&led);
+			if (rc < 0) {
+				dev_err(led.chip->dev, "__tri_led_set %s failed, rc=%d\n",
+						led.cdev.name, rc);
+				return rc;
+			}
+		}
+	}
+
+	return 0;
+}
+
+static const struct dev_pm_ops qpnp_tri_led_pm_ops = {
+	SET_LATE_SYSTEM_SLEEP_PM_OPS(qpnp_tri_led_suspend, qpnp_tri_led_resume)
+};
+
 static const struct of_device_id qpnp_tri_led_of_match[] = {
 	{ .compatible = "qcom,tri-led",},
 	{ },
@@ -643,9 +732,11 @@ static struct platform_driver qpnp_tri_led_driver = {
 	.driver		= {
 		.name		= "leds-qti-tri-led",
 		.of_match_table	= qpnp_tri_led_of_match,
+		.pm = &qpnp_tri_led_pm_ops,
 	},
 	.probe		= qpnp_tri_led_probe,
 	.remove		= qpnp_tri_led_remove,
+	.shutdown	= qpnp_tri_led_shutdown,
 };
 module_platform_driver(qpnp_tri_led_driver);
 
