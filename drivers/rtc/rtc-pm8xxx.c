@@ -61,6 +61,7 @@ struct pm8xxx_rtc {
 	const struct pm8xxx_rtc_regs *regs;
 	struct device *rtc_dev;
 	spinlock_t ctrl_reg_lock;
+	bool enable_rtc_irq;
 };
 
 /*
@@ -422,6 +423,56 @@ static int pm8xxx_rtc_enable(struct pm8xxx_rtc *rtc_dd)
 	return 0;
 }
 
+static ssize_t pm8xxx_rtc_irq_enable_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf,
+				  size_t count)
+{
+	struct pm8xxx_rtc *pdata = dev_get_drvdata(dev);
+	int ret;
+	bool val;
+
+	if (!pdata) {
+		pr_err("pdata is NULL\n");
+		return -EINVAL;
+	}
+
+	ret = kstrtobool(buf, &val);
+	if (ret) {
+		pr_err("Parse buf failed keep previous val\n");
+		return count;
+	}
+
+	if (val) {
+		pr_err("Enable rtc wake up\n");
+		pdata->enable_rtc_irq = true;
+	} else {
+		pr_err("Disable rtc wake up\n");
+		pdata->enable_rtc_irq = false;
+	}
+
+	return count;
+}
+
+static ssize_t pm8xxx_rtc_irq_enable_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct pm8xxx_rtc *pdata = dev_get_drvdata(dev);
+
+	return scnprintf(buf, 2, "%d\n", (pdata->enable_rtc_irq)? 1 : 0);
+}
+
+static DEVICE_ATTR_RW(pm8xxx_rtc_irq_enable);
+
+static struct attribute *pm8xxx_rtc_sysfs_attrs[] = {
+	&dev_attr_pm8xxx_rtc_irq_enable.attr,
+	NULL,
+};
+
+static struct attribute_group pm8xxx_rtc_sysfs_attr_grp = {
+	.attrs = pm8xxx_rtc_sysfs_attrs,
+};
+
 static const struct pm8xxx_rtc_regs pm8921_regs = {
 	.ctrl		= 0x11d,
 	.write		= 0x11f,
@@ -518,6 +569,7 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 
 	rtc_dd->regs = match->data;
 	rtc_dd->rtc_dev = &pdev->dev;
+	rtc_dd->enable_rtc_irq = false; //disable rtc irq default in suspend status
 
 	rc = pm8xxx_rtc_enable(rtc_dd);
 	if (rc)
@@ -535,6 +587,10 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 			__func__, PTR_ERR(rtc_dd->rtc));
 		return PTR_ERR(rtc_dd->rtc);
 	}
+
+	rc = sysfs_create_group(&pdev->dev.kobj, &pm8xxx_rtc_sysfs_attr_grp);
+	if (rc)
+		pr_err("%s: pm8xxx_rtc sysfs group creation failed %d\n", __func__, rc);
 
 	/* Request the alarm IRQ */
 	rc = devm_request_any_context_irq(&pdev->dev, rtc_dd->rtc_alarm_irq,
@@ -569,8 +625,15 @@ static int pm8xxx_rtc_suspend(struct device *dev)
 {
 	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(dev);
 
-	if (device_may_wakeup(dev))
-		disable_irq_wake(rtc_dd->rtc_alarm_irq);
+	if (device_may_wakeup(dev)) {
+		if (rtc_dd->enable_rtc_irq) {
+			pr_err("%s: Enable pm8xxx RTC IRQ !!\n", __func__);
+			enable_irq_wake(rtc_dd->rtc_alarm_irq);
+		} else {
+			pr_err("%s: Disable pm8xxx RTC IRQ !!\n", __func__);
+			disable_irq_wake(rtc_dd->rtc_alarm_irq);
+		}
+	}	
 
 	return 0;
 }
