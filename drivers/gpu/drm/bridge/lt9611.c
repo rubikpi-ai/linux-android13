@@ -39,11 +39,19 @@
 #include <linux/string.h>
 #include <linux/msm_ext_display.h>
 #include "lt9611.h"
+#include <linux/extcon.h>
+#include <linux/extcon-provider.h>
 
 static const struct regmap_config lt9611_regmap_config = {
 	.reg_bits = 8,
 	.val_bits = 8,
 	.cache_type = REGCACHE_NONE,
+};
+
+static struct extcon_dev *hdmi_extcon;
+static const unsigned int hdmi_ext_disp_supported_cable[] = {
+	EXTCON_DISP_HDMI,
+	EXTCON_NONE,
 };
 
 static struct lt9611_video_cfg video_tab[] = {
@@ -134,11 +142,13 @@ static void lt9611_hpd_work(struct work_struct *work)
 		!pdata->connector.funcs->detect)
 		return;
 
+	pr_info("%s: connector.status(%d) hpd_status(%d)\n", __func__, pdata->connector.status, pdata->hpd_status);
 	dev = pdata->connector.dev;
 	last_status = pdata->connector.status;
 	// pdata->connector.status =
 	// 	pdata->connector.funcs->detect(&pdata->connector, true);
-	pdata->connector.status = connector_status_connected;
+	pdata->connector.status = pdata->hpd_status ? connector_status_connected :
+								connector_status_disconnected;
 	if (last_status == pdata->connector.status)
 		return;
 
@@ -146,7 +156,7 @@ static void lt9611_hpd_work(struct work_struct *work)
 		pdata->connector.name);
 	scnprintf(status, 32, "status=%s",
 		drm_get_connector_status_name(pdata->connector.status));
-	pr_debug("[%s]:[%s]\n", name, status);
+	pr_err("%s: [%s]:[%s]\n", __func__, name, status);
 	envp[0] = name;
 	envp[1] = status;
 	envp[2] = event_string;
@@ -156,6 +166,7 @@ static void lt9611_hpd_work(struct work_struct *work)
 	if (dev->mode_config.funcs->output_poll_changed)
 		dev->mode_config.funcs->output_poll_changed(dev);
 	drm_client_dev_hotplug(dev);
+	extcon_set_state_sync(hdmi_extcon, EXTCON_DISP_HDMI, pdata->hpd_status);
 }
 
 static struct lt9611 *bridge_to_lt9611(struct drm_bridge *bridge)
@@ -640,7 +651,7 @@ lt9611_connector_detect(struct drm_connector *connector, bool force)
 			lt9611_helper_read_edid(pdata);
 		}
 	}
-	connector->status = connector_status_connected;
+	connector->status = connector_status_disconnected;
 	if (hdmi_enable_output)
 		return connector_status_connected;
 
@@ -1123,6 +1134,11 @@ static void lt9611_bridge_pre_enable(struct drm_bridge *bridge)
 		} else {
 		dev_info(lt9611->dev, "First time through, not calling lt9611_on\n");
 		first_time = false;
+	}
+
+	if (lt9611_get_hpd_status(lt9611)) {
+		dev_dbg(lt9611->dev,"Hpd changed\n");
+		queue_work(lt9611->wq, &lt9611->hpd_work);
 	}
 }
 
@@ -2383,6 +2399,14 @@ static int lt9611_probe(struct i2c_client *client,
 		}
 	}
 #endif
+	hdmi_extcon = devm_extcon_dev_allocate(&client->dev, hdmi_ext_disp_supported_cable);
+	ret = devm_extcon_dev_register(&client->dev, hdmi_extcon);
+	if (ret) {
+		pr_err("Failed to allocate extcon device\n");
+	} else {
+		hdmi_extcon->name = "a84000.i2c/i2c-6/6-0039";
+	}
+
 	return 0;
 
 err_disable_regulators:

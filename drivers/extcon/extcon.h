@@ -38,6 +38,7 @@
  * optional callbacks may be needed. However, the values in "internal data"
  * are overwritten by register function.
  */
+#if 0
 struct extcon_dev {
 	/* Optional user initializing data */
 	const char *name;
@@ -62,5 +63,5 @@ struct extcon_dev {
 	struct attribute **attrs_muex;
 	struct device_attribute *d_attrs_muex;
 };
-
+#endif
 #endif /* __LINUX_EXTCON_INTERNAL_H__ */
