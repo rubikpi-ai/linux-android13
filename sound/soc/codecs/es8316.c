@@ -1003,7 +1003,23 @@ static struct snd_soc_jack_pin es8316_headset_pins[] = {
 
 void es8316_power_off()
 {
-	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(es8316_component);
+	struct es8316_priv *es8316;
+
+	if (!es8316_component) {
+		pr_err("%s: es8316_component is NULL\n", __func__);
+		return;
+	}
+
+	es8316 = snd_soc_component_get_drvdata(es8316_component);
+	if (!es8316) {
+		pr_err("%s: es8316 private data is NULL\n", __func__);
+		return;
+	}
+
+	if (!gpio_is_valid(es8316->power_en_gpio)) {
+		pr_err("%s: invalid power enable GPIO\n", __func__);
+		return;
+	}
 
 	pr_info("%s: power off\n", __func__);
 	gpio_set_value(es8316->power_en_gpio, 0);
