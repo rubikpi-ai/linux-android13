@@ -48,6 +48,8 @@
 #ifdef CONFIG_QGKI_MSM_BOOT_TIME_MARKER
 #include <soc/qcom/boot_stats.h>
 #endif
+#include <linux/debugfs.h>
+#include <linux/seq_file.h>
 
 #include "core.h"
 #include "gadget.h"
@@ -534,6 +536,8 @@ struct dwc3_msm {
 	bool			dual_port;
 
 	bool			perf_mode;
+
+	struct regulator	*usba2_reg; /* RUBIK Pi USB2.0*/
 };
 
 #define USB_HSPHY_3P3_VOL_MIN		3050000 /* uV */
@@ -4326,6 +4330,7 @@ static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
 {
 	struct dwc3_msm *mdwc = dev_get_drvdata(dev);
 	struct dwc3 *dwc = platform_get_drvdata(mdwc->dwc3);
+	int ret = 0;
 
 	if (sysfs_streq(buf, "peripheral")) {
 		if (dwc->dr_mode == USB_DR_MODE_HOST) {
@@ -4335,9 +4340,21 @@ static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
 
 		mdwc->vbus_active = true;
 		mdwc->id_state = DWC3_ID_FLOAT;
+
+		if (!IS_ERR_OR_NULL(mdwc->usba2_reg)) {
+			ret = regulator_disable(mdwc->usba2_reg);
+			if (ret)
+				dev_err(dev, "cannot disable usba2 regulator\n");
+		}
 	} else if (sysfs_streq(buf, "host")) {
 		mdwc->vbus_active = false;
 		mdwc->id_state = DWC3_ID_GROUND;
+
+		if (!IS_ERR_OR_NULL(mdwc->usba2_reg)) {
+			ret = regulator_enable(mdwc->usba2_reg);
+			if (ret)
+				dev_err(dev, "cannot enable usba2 regulator\n");
+		}
 	} else {
 		mdwc->vbus_active = false;
 		mdwc->id_state = DWC3_ID_FLOAT;
@@ -4685,6 +4702,18 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, mdwc);
 	mdwc->dev = &pdev->dev;
+
+	mdwc->usba2_reg = devm_regulator_get(mdwc->dev, "usba2");
+	if (IS_ERR(mdwc->usba2_reg)) {
+		mdwc->usba2_reg = NULL;
+		dev_err(&pdev->dev, "Unable to obtain power supply.\n");
+	}
+
+	if (!IS_ERR_OR_NULL(mdwc->usba2_reg)) {
+		ret = regulator_enable(mdwc->usba2_reg);
+		if (ret)
+			dev_err(&pdev->dev, "cannot enable usba2 regulator\n");
+	}
 
 	INIT_LIST_HEAD(&mdwc->req_complete_list);
 	INIT_WORK(&mdwc->resume_work, dwc3_resume_work);
