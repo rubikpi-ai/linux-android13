@@ -1892,11 +1892,82 @@ static ssize_t edid_buf_show(struct device *dev,
 	return len;
 }
 
+static ssize_t tx_phy_config_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	unsigned int clk_swing;
+	unsigned int d0_swing;
+	unsigned int d1_swing;
+	unsigned int d2_swing;
+	struct lt9611 *lt9611 = dev_get_drvdata(dev);
+
+	mutex_lock(&lt9611->lock);
+	l9611_write(lt9611->regmap, 0xff, 0x80);
+	l9611_write(lt9611->regmap, 0xee, 0x01);
+
+	l9611_write(lt9611->regmap, 0xff, 0x81);
+	lt9611_read(lt9611->regmap, 0x40, &clk_swing);
+	lt9611_read(lt9611->regmap, 0x41, &d0_swing);
+	lt9611_read(lt9611->regmap, 0x42, &d1_swing);
+	lt9611_read(lt9611->regmap, 0x43, &d2_swing);
+
+	l9611_write(lt9611->regmap, 0xff, 0x80);
+	l9611_write(lt9611->regmap, 0xee, 0x00);
+	msleep(50);
+	mutex_unlock(&lt9611->lock);
+
+	return scnprintf(buf, PAGE_SIZE, "tx_phy_config: clk_swing=%d, d0_swing=%d, d1_swing=%d, d2_swing=%d\n",
+			clk_swing, d0_swing, d1_swing,d2_swing);
+};
+
+static ssize_t tx_phy_config_store(struct device *dev,
+		struct device_attribute *attr, const char *buf,
+		size_t count)
+{
+	unsigned int clk_swing;
+	unsigned int d0_swing;
+	unsigned int d1_swing;
+	unsigned int d2_swing;
+	struct lt9611 *lt9611 = dev_get_drvdata(dev);
+
+	if (!lt9611)
+		return -EINVAL;
+
+	if (sscanf(buf, "%d %d %d %d", &clk_swing, &d0_swing, &d1_swing, &d2_swing) != 4)
+		goto err;
+
+	if (!clk_swing || !d0_swing || !d1_swing || !d2_swing)
+		goto err;
+
+	mutex_lock(&lt9611->lock);
+	l9611_write(lt9611->regmap, 0xff, 0x80);
+	l9611_write(lt9611->regmap, 0xee, 0x01);
+
+	l9611_write(lt9611->regmap, 0xff, 0x81);
+	l9611_write(lt9611->regmap, 0x40, clk_swing);
+	l9611_write(lt9611->regmap, 0x41, d0_swing);
+	l9611_write(lt9611->regmap, 0x42, d1_swing);
+	l9611_write(lt9611->regmap, 0x43, d2_swing);
+
+	l9611_write(lt9611->regmap, 0xff, 0x80);
+	l9611_write(lt9611->regmap, 0xee, 0x00);
+	msleep(50);
+	mutex_unlock(&lt9611->lock);
+
+	dev_err(lt9611->dev, "tx_phy_config: clk_swing=%d d0_swing=%d, d1_swing=%d, d2_swing=%d\n",
+			clk_swing, d0_swing, d1_swing, d2_swing);
+
+	return count;
+err:
+	return -EINVAL;
+}
+
 static DEVICE_ATTR_RO(detect_info);
 static DEVICE_ATTR_WO(send_cec_msg);
 static DEVICE_ATTR_RO(get_hpd_stat);
 static DEVICE_ATTR_RW(enable_hdmi_output);
 static DEVICE_ATTR_RO(edid_buf);
+static DEVICE_ATTR_RW(tx_phy_config);
 
 static struct attribute *lt9611_sysfs_attrs[] = {
 	&dev_attr_detect_info.attr,
@@ -1904,6 +1975,7 @@ static struct attribute *lt9611_sysfs_attrs[] = {
 	&dev_attr_get_hpd_stat.attr,
 	&dev_attr_enable_hdmi_output.attr,
 	&dev_attr_edid_buf.attr,
+	&dev_attr_tx_phy_config.attr,
 	NULL,
 };
 
