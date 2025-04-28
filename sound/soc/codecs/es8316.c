@@ -899,7 +899,7 @@ static int es8316_init_regs(struct snd_soc_component *component)
 	snd_soc_component_write(component, ES8316_ADC_ALC6_REG2E, 0xab);
 
 	snd_soc_component_write(component, ES8316_SYS_VMIDSEL, 0xff);
-	snd_soc_component_write(component, ES8316_CLKMGR_ADCOSR, 0x32);
+	// snd_soc_component_write(component, ES8316_CLKMGR_ADCOSR, 0x32);
 
 	snd_soc_component_update_bits(component, ES8316_SERDATA_DAC,
 			    ES8316_SERDATA2_LEN_MASK, ES8316_SERDATA2_LEN_16);
